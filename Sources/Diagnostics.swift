@@ -276,7 +276,7 @@ struct Snapshot: Codable, Sendable {
     func markdownReport() -> String {
         let verdict = self.verdict
         var lines: [String] = []
-        lines.append("# Claude 环境体检报告 (v1.2.0)")
+        lines.append("# Claude 环境体检报告 (v\(UpdateChecker.currentAppVersion))")
         lines.append("")
         lines.append("- 采样时间：\(capturedAt.formatted(date: .numeric, time: .standard))")
         lines.append("- 检测模式：\(online ? "联网实测" : "仅本机检查")（\(probeRouteDescription)）")

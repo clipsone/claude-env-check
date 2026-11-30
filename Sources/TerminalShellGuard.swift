@@ -35,7 +35,7 @@ enum TerminalShellGuard {
         """
         #!/bin/bash
         \(managedMarker)
-        # Claude Code terminal anti-leak wrapper installed by Claude 环境体检 (v1.2.0)
+        # Claude Code terminal anti-leak wrapper installed by Claude 环境体检 (v\(UpdateChecker.currentAppVersion))
         # Verifies local circuit-breaker guard health (<50ms, zero external traffic) before executing `claude`.
         set -euo pipefail
 

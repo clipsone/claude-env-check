@@ -1,11 +1,11 @@
-# Claude 环境体检 (v1.2.0 · macOS + Windows 双平台)
+# Claude 环境体检 (v1.2.1 · macOS + Windows 双平台)
 
 原生轻量级、零 Root / 零管理员权限的 **Claude 本地熔断守卫 + Clash/Mihomo 深度共生 + 多源 IP 黑名单投票 + 全家桶隔离工作台**：
 
 - **macOS 原生版（Apple Silicon macOS 13+）**：纯 Swift 6 / SwiftUI 原生应用（< 5 MB，零 Node.js，零 Root 守护进程，配备原生 Retina 应用图标）。
 - **Windows 原生版（Windows 10/11 amd64）**：纯 Go 零 CGO 静态单文件 `.exe`（零 DLL / 零 .NET / 零 Node 依赖，原生 Win32 系统托盘 + 本地加密令牌 Web 控制台，免 UAC 管理员权限）。
 
-## 核心能力（v1.2.0 全平台闭环）
+## 核心能力（v1.2.1 全平台闭环）
 
 1. **联网与本机体检及多源黑名单核验**：
    - Anthropic 官方 **185 国**支持清单校验（新加坡/台湾/英/德/法/加/日/美等）；
@@ -53,5 +53,5 @@ bash build.sh --test --install --dmg
 ```bash
 cd windows
 go test -v ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../build/Claude-Environment-Check-1.2.0-windows-amd64.exe ./cmd/claude-env-check
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../build/Claude-Environment-Check-1.2.1-windows-amd64.exe ./cmd/claude-env-check
 ```

@@ -499,7 +499,7 @@ private struct CheckView: View {
                             Text("Claude 环境体检")
                                 .font(.system(size: 26, weight: .semibold))
                                 .accessibilityAddTraits(.isHeader)
-                            Text("v1.2.0")
+                            Text("v\(UpdateChecker.currentAppVersion)")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.teal)
                                 .padding(.horizontal, 7)
