@@ -825,12 +825,10 @@ final class ProtectionGuardEngine: ObservableObject {
     private func makeProxyServer() -> CircuitBreakerProxy {
         CircuitBreakerProxy(
             onAudit: { [weak self] entry in
-                Task {
+                Task { @MainActor in
                     let result = await ConnectionAuditLog.shared.append(entry)
-                    await MainActor.run {
-                        self?.auditStats = result.stats
-                        self?.recentAuditEntries = result.recent
-                    }
+                    self?.auditStats = result.stats
+                    self?.recentAuditEntries = result.recent
                 }
             },
             onTunnelCountChange: { [weak self] count in
