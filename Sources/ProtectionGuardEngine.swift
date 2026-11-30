@@ -1024,7 +1024,8 @@ final class ProtectionGuardEngine: ObservableObject {
 
     private func requestNotificationAuthorizationIfBundled() {
         guard canUseUserNotifications else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        // UserNotifications may invoke this completion away from the main actor.
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, _ in }
     }
 
     private func postNotification(title: String, body: String) {
@@ -1034,6 +1035,6 @@ final class ProtectionGuardEngine: ObservableObject {
         content.body = body
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { _ in }
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 }
