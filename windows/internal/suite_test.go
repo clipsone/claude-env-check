@@ -54,6 +54,13 @@ func TestIPReputationMultiSourceVoting(t *testing.T) {
 	if refused.Outcome != "unavailable" {
 		t.Fatalf("expected unavailable for Spamhaus refusal, got %s", refused.Outcome)
 	}
+	partial := reputation.Synthesize("192.0.2.1", []reputation.Vote{
+		refused,
+		reputation.ClassifyDroneBL(nil),
+	})
+	if !strings.Contains(partial.Headline, "无法确认") || partial.BlacklistChecked != 1 {
+		t.Fatalf("incomplete reputation coverage must not be reported as clean: %+v", partial)
+	}
 	// Spamhaus PBL is residential dynamic IP, must be clean
 	pbl := reputation.ClassifySpamhausZen([]string{"127.0.0.10"})
 	if pbl.Outcome != "clean" || pbl.Category != "residentialPBL" {
@@ -330,5 +337,71 @@ func TestClashMultiClientScriptsAndSettingsAndWorkbench(t *testing.T) {
 	}
 	if err := workbench.UninstallShellGuard(home); err != nil || workbench.IsShellGuardInstalled(home) {
 		t.Fatalf("uninstall shell guard failed: %v", err)
+	}
+}
+
+func TestManagedClientRoutesRequireClaudeTrafficOnTheirOwnPort(t *testing.T) {
+	upstream, stopUpstream := startMockHTTPConnectServer(t)
+	defer stopUpstream()
+	cb := proxy.NewCircuitBreaker(nil, nil)
+	open := proxy.GateState{Open: true, CountryCode: "US"}
+	primary, err := cb.Start(17917, upstream, proxy.ProtoHTTP, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cb.Stop()
+
+	clients := []proxy.GuardClient{proxy.ClientCode, proxy.ClientDesktop, proxy.ClientBrowser}
+	used := map[int]bool{primary: true}
+	for _, client := range clients {
+		port := cb.ClientPort(client)
+		if port == 0 || used[port] {
+			t.Fatalf("expected a separate loopback port for %s, got %d", client, port)
+		}
+		used[port] = true
+	}
+
+	request := "CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"
+	health := "GET /__claude_guard_health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+	unrelated := "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n"
+	sendRaw(t, cb.ClientPort(proxy.ClientCode), health, "")
+	sendRaw(t, primary, request, "diagnosis")
+	sendRaw(t, cb.ClientPort(proxy.ClientCode), unrelated, "unrelated")
+	for _, client := range clients {
+		if cb.ClientVerified(client) {
+			t.Fatalf("probe or unrelated traffic verified %s", client)
+		}
+	}
+	for i, client := range clients {
+		_, echoed := sendRaw(t, cb.ClientPort(client), request, "managed")
+		if echoed != "http-echo:managed" {
+			t.Fatalf("%s did not forward the response: %q", client, echoed)
+		}
+		deadline := time.Now().Add(time.Second)
+		for !cb.ClientVerified(client) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if !cb.ClientVerified(client) {
+			t.Fatalf("missing evidence for %s", client)
+		}
+		for _, other := range clients[i+1:] {
+			if cb.ClientVerified(other) {
+				t.Fatalf("%s traffic verified %s", client, other)
+			}
+		}
+	}
+
+	cb.SetGate(proxy.GateState{TripReason: "Test trip"})
+	for _, client := range clients {
+		first, _ := sendRaw(t, cb.ClientPort(client), request, "")
+		if cb.ClientVerified(client) || !strings.HasPrefix(first, "HTTP/1.1 503") {
+			t.Fatalf("trip did not clear and block %s", client)
+		}
+	}
+	cb.SetGate(open)
+	for _, client := range clients {
+		if cb.ClientVerified(client) {
+			t.Fatalf("reopening reused earlier evidence for %s", client)
+		}
 	}
 }

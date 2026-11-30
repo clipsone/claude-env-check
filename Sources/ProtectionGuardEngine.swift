@@ -50,6 +50,7 @@ final class ProtectionGuardEngine: ObservableObject {
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var appliedProcessEnv: [String: String] = [:]
     @Published private(set) var activeTunnels: Int = 0
+    @Published private(set) var observedGuardClients: Set<GuardClient> = []
     @Published private(set) var auditStats: ConnectionAuditStats = .empty
     @Published private(set) var recentAuditEntries: [ConnectionAuditEntry] = []
     @Published private(set) var issue: String?
@@ -138,6 +139,20 @@ final class ProtectionGuardEngine: ObservableObject {
 
     var isGuardProxyRunning: Bool {
         proxy?.listeningPort != nil
+    }
+
+    func clientGuardPort(_ client: GuardClient) -> Int? {
+        proxy?.clientPort(client)
+    }
+
+    func resetClientVerification(_ client: GuardClient) {
+        proxy?.resetClientVerification(client)
+        observedGuardClients = proxy?.observedClients ?? []
+    }
+
+    var isCodeGuardConfigured: Bool {
+        guard isGuardProxyRunning, case let .active(port, .guardProxy, _, _) = protectionStatus else { return false }
+        return port == clientGuardPort(.code) || port == proxy?.listeningPort
     }
 
     var needsBackgroundKeepAlive: Bool {
@@ -407,9 +422,9 @@ final class ProtectionGuardEngine: ObservableObject {
             case let .active(port, mode, savedUpstream, appliedEnv):
                 appliedProcessEnv = appliedEnv
                 if mode == .guardProxy {
-                    if proxy?.listeningPort == port {
+                    if let listeningPort = proxy?.listeningPort {
                         upstreamPort = savedUpstream ?? upstreamPort
-                        guardPort = port
+                        guardPort = listeningPort
                     } else {
                         protectionStatus = .recovery(port: port, mode: mode, upstreamPort: savedUpstream, appliedEnv: appliedEnv)
                         phase = .idle
@@ -426,8 +441,8 @@ final class ProtectionGuardEngine: ObservableObject {
                 }
             case let .recovery(port, _, savedUpstream, appliedEnv):
                 appliedProcessEnv = appliedEnv
-                guardPort = port
-                upstreamPort = savedUpstream
+                guardPort = proxy?.listeningPort ?? port
+                upstreamPort = savedUpstream ?? upstreamPort
                 if !isGuardProxyRunning {
                     phase = .idle
                 }
@@ -510,13 +525,18 @@ final class ProtectionGuardEngine: ObservableObject {
                     preferredPort: 17899,
                     upstreamPort: upstream,
                     upstreamProtocol: proto,
-                    initialState: .open(exitIP: exitIP, countryCode: exitCode)
+                    initialState: .open(exitIP: exitIP, countryCode: exitCode),
+                    clientEndpoints: true
                 )
                 do {
+                    guard let codePort = server.clientPort(.code) else {
+                        throw CircuitBreakerError.listenerFailed("Claude Code 守护端口未就绪")
+                    }
                     try await protection.start(
-                        port: boundPort,
+                        port: codePort,
                         mode: .guardProxy,
                         upstreamPort: upstream,
+                        primaryGuardPort: boundPort,
                         extraEnv: extraEnv
                     )
                 } catch {
@@ -586,16 +606,20 @@ final class ProtectionGuardEngine: ObservableObject {
             let exitCode = geo.primaryCountryCode!
             let exitIP = geo.primaryIP!
 
+            let savedPrimaryPort = try await protection.savedPrimaryGuardPort()
+            let expectedPrimaryPort = savedPrimaryPort ?? savedGuardPort
             let server = makeProxyServer()
             let boundPort = try await server.start(
-                preferredPort: savedGuardPort,
+                preferredPort: expectedPrimaryPort,
                 upstreamPort: upstream,
                 upstreamProtocol: proto,
-                initialState: .open(exitIP: exitIP, countryCode: exitCode)
+                initialState: .open(exitIP: exitIP, countryCode: exitCode),
+                clientEndpoints: true,
+                codePort: savedPrimaryPort == nil ? nil : savedGuardPort
             )
-            guard boundPort == savedGuardPort else {
+            guard boundPort == expectedPrimaryPort else {
                 server.stop()
-                throw CircuitBreakerError.listenerFailed("原守护端口 \(savedGuardPort) 已被其他进程占用，请先恢复原有设置再重新启动。")
+                throw CircuitBreakerError.listenerFailed("原守护端口 \(expectedPrimaryPort) 已被其他进程占用，请先恢复原有设置再重新启动。")
             }
             self.proxy = server
             self.guardPort = boundPort
@@ -634,6 +658,7 @@ final class ProtectionGuardEngine: ObservableObject {
         pinnedCountry = nil
         pinnedIP = nil
         activeTunnels = 0
+        observedGuardClients = []
         appliedProcessEnv = [:]
         lastNotifiedTripReason = nil
 
@@ -668,6 +693,7 @@ final class ProtectionGuardEngine: ObservableObject {
     func recheckNow(acceptNewIP: Bool = false) async {
         guard !verifying, let upstream = upstreamPort, isGuardProxyRunning else { return }
         verifying = true
+        protectionStatus = try? await protection.status()
         defer { verifying = false }
 
         let started = ContinuousClock.now
@@ -819,6 +845,12 @@ final class ProtectionGuardEngine: ObservableObject {
                     guard now.timeIntervalSince(self.lastUpstreamFailureRecheckAt) >= 4 else { return }
                     self.lastUpstreamFailureRecheckAt = now
                     await self.recheckNow()
+                }
+            },
+            onClientVerificationChange: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.observedGuardClients = self.proxy?.observedClients ?? []
                 }
             }
         )

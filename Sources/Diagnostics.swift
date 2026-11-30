@@ -127,6 +127,7 @@ enum ReadingSeverity: String, Codable, Equatable, Sendable {
     case ok
     case caution
     case danger
+    case unconfirmed
     case neutral
 }
 
@@ -149,6 +150,10 @@ struct Reading: Codable, Equatable, Sendable {
 
     static let pending = Self("待联网检测", .pending, severity: .neutral)
     static let unavailable = Self("无法读取", .unavailable, severity: .neutral)
+
+    static func unconfirmed(_ detail: String) -> Self {
+        Self("无法确认", .unavailable, severity: .unconfirmed, detail: detail)
+    }
 
     var isComparable: Bool {
         switch state {
@@ -218,6 +223,7 @@ struct EnvironmentVerdict: Equatable, Sendable {
     let cautionCount: Int
     let dangerCount: Int
     let pendingCount: Int
+    let unconfirmedCount: Int
     let actions: [RecommendedAction]
 }
 
@@ -293,6 +299,7 @@ struct Snapshot: Codable, Sendable {
                 case .ok: icon = "🟢"
                 case .caution: icon = "🟡"
                 case .danger: icon = "🔴"
+                case .unconfirmed: icon = "❔"
                 case .neutral: icon = r.state == .pending ? "⏳" : "⚪"
                 }
                 let compactValue = r.value.replacingOccurrences(of: "\n", with: " / ")
@@ -424,7 +431,7 @@ enum Diagnostics {
     private static func buildEgressRegionReading(geo: MultiSourceGeoReport?) -> Reading {
         guard let geo else { return .pending }
         guard let ip = geo.primaryIP else {
-            return Reading("未能获取公网出口 IP", .failed, severity: .danger, detail: "3 家 GeoIP 源均未返回有效结果，请检查网络连接或代理可用性")
+            return .unconfirmed("GeoIP 来源均未返回有效出口 IP，请检查网络连接或代理可用性")
         }
         let code = geo.primaryCountryCode
         let support = ClaudeRegions.support(for: code)
@@ -472,7 +479,7 @@ enum Diagnostics {
                            .response, severity: .caution,
                            detail: "仅 \(source) 成功，暂不足以交叉核验（\(summaryList)）")
         case .unavailable:
-            return Reading("多源查询均失败", .failed, severity: .danger, detail: summaryList)
+            return .unconfirmed(summaryList)
         }
     }
 
@@ -501,17 +508,16 @@ enum Diagnostics {
     static func buildIPReputationReading(report: IPReputationReport?, online: Bool) -> Reading {
         guard online else { return .pending }
         guard let report else {
-            return Reading("无 IPv4 出口可检", .unavailable, severity: .neutral,
-                           detail: "联网测得 IPv4 出口后将自动进行多源黑名单与 Tor 库交叉投票")
+            return .unconfirmed("未获得可用于黑名单查询的公网 IPv4 地址")
         }
-        return Reading(report.headline, .response, severity: report.severity, detail: report.detail)
+        let state: Reading.State = report.severity == .unconfirmed ? .unavailable : .response
+        return Reading(report.headline, state, severity: report.severity, detail: report.detail)
     }
 
-    private static func buildIPv6Reading(dualStack: DualStackReport?, geo: MultiSourceGeoReport?) -> Reading {
+    static func buildIPv6Reading(dualStack: DualStackReport?, geo: MultiSourceGeoReport?) -> Reading {
         guard let dualStack else { return .pending }
         guard let ipv6 = dualStack.ipv6 else {
-            return Reading("未暴露公网 IPv6", .response, severity: .ok,
-                           detail: "当前探测路径无 IPv6 公网直出，不存在 IPv6 绕过代理泄漏风险")
+            return .unconfirmed(dualStack.ipv6Failure ?? "当前检测路径未返回公网 IPv6 地址")
         }
         let v6Code = dualStack.ipv6Geo?.countryCode
         let v4Code = geo?.primaryCountryCode
@@ -565,8 +571,7 @@ enum Diagnostics {
     private static func buildDNSLeakReading(probe: DNSProbeReport?, geo: MultiSourceGeoReport?, route: ProbeRoute) -> Reading {
         guard let probe else { return .pending }
         guard let resolverIP = probe.recursiveResolverIP else {
-            return Reading("未能测得递归 DNS 出口", .failed, severity: .caution,
-                           detail: "系统解析器对 whoami.ds.akahelp.net / o-o.myaddr.l.google.com 均未返回 TXT 记录")
+            return .unconfirmed("系统解析器未返回可用的递归 DNS 出口数据")
         }
         let dnsCode = probe.resolverGeo?.countryCode
         let dnsSupport = ClaudeRegions.support(for: dnsCode)
@@ -752,6 +757,7 @@ enum Diagnostics {
         var cautionCount = 0
         var dangerCount = 0
         var pendingCount = 0
+        var unconfirmedCount = 0
         var actions: [RecommendedAction] = []
 
         for id in ReadingID.allCases {
@@ -764,6 +770,7 @@ enum Diagnostics {
             case .ok: okCount += 1
             case .caution: cautionCount += 1
             case .danger: dangerCount += 1
+            case .unconfirmed: unconfirmedCount += 1
             case .neutral: break
             }
         }
@@ -882,7 +889,7 @@ enum Diagnostics {
                     level: .risk,
                     headline: "本机配置发现 \(dangerCount) 项高风险问题",
                     summary: "尚未执行联网实测；建议先修复本机配置告警，再点击「联网检测」核验公网出口与 DNS。",
-                    okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount,
+                    okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount, unconfirmedCount: unconfirmedCount,
                     actions: actions
                 )
             }
@@ -892,26 +899,36 @@ enum Diagnostics {
                 summary: cautionCount > 0
                     ? "发现 \(cautionCount) 项本机配置提示；点击右上角「联网检测」验证出口国家、IPv6 与真实 DNS 出口。"
                     : "本机代理与 Claude 配置未见异常；点击右上角「联网检测」执行全链路出口体检。",
-                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount,
+                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount, unconfirmedCount: unconfirmedCount,
                 actions: actions
             )
         }
 
+        let coverage = unconfirmedCount > 0 ? " · 无法确认 \(unconfirmedCount) 项" : ""
         if dangerCount > 0 {
             return EnvironmentVerdict(
                 level: .risk,
                 headline: "发现 \(dangerCount) 项高风险问题，暂不建议直接登录 Claude",
-                summary: "通过 \(okCount) 项 · 高风险 \(dangerCount) 项 · 注意 \(cautionCount) 项（路径：\(snapshot.probeRouteDescription)）",
-                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount,
+                summary: "通过 \(okCount) 项 · 高风险 \(dangerCount) 项 · 注意 \(cautionCount) 项\(coverage)（路径：\(snapshot.probeRouteDescription)）",
+                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount, unconfirmedCount: unconfirmedCount,
                 actions: actions
+            )
+        }
+        if unconfirmedCount > 0 {
+            return EnvironmentVerdict(
+                level: .caution,
+                headline: "部分联网检测无法确认",
+                summary: "通过 \(okCount) 项 · 注意 \(cautionCount) 项\(coverage)（路径：\(snapshot.probeRouteDescription)）",
+                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount,
+                pendingCount: pendingCount, unconfirmedCount: unconfirmedCount, actions: actions
             )
         }
         if cautionCount > 0 {
             return EnvironmentVerdict(
                 level: .caution,
                 headline: "出口核心合规，但有 \(cautionCount) 项建议关注",
-                summary: "通过 \(okCount) 项 · 无高危阻断 · 注意 \(cautionCount) 项（路径：\(snapshot.probeRouteDescription)）",
-                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount,
+                summary: "通过 \(okCount) 项 · 无高危阻断 · 注意 \(cautionCount) 项\(coverage)（路径：\(snapshot.probeRouteDescription)）",
+                okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount, unconfirmedCount: unconfirmedCount,
                 actions: actions
             )
         }
@@ -919,7 +936,7 @@ enum Diagnostics {
             level: .healthy,
             headline: "环境合规，各项实测均已通过",
             summary: "通过 \(okCount) 项 · 零高危 · 零告警（路径：\(snapshot.probeRouteDescription)）",
-            okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount,
+            okCount: okCount, cautionCount: cautionCount, dangerCount: dangerCount, pendingCount: pendingCount, unconfirmedCount: unconfirmedCount,
             actions: actions
         )
     }
@@ -1103,10 +1120,10 @@ enum Diagnostics {
         return max(1, Int(ms.rounded()))
     }
 
-    private static func networkError(_ error: Error) -> Reading {
+    static func networkError(_ error: Error) -> Reading {
         let detail: String
         switch (error as? URLError)?.code {
-        case .timedOut: detail = "请求超时"
+        case .timedOut: return .unconfirmed("请求超时")
         case .notConnectedToInternet: detail = "网络不可用"
         case .cannotFindHost, .dnsLookupFailed: detail = "域名解析失败"
         case .cannotConnectToHost: detail = "无法建立连接"

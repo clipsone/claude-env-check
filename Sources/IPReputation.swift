@@ -137,6 +137,7 @@ enum IPReputationProber {
     /// Scientific multi-source consensus voting — avoids single-source false alarms (like IPQS over-flagging).
     static func synthesize(ip: String, votes: [ReputationVote]) -> IPReputationReport {
         let blacklistVotes = votes.filter { $0.category == .blacklist || $0.category == .residentialPBL || $0.category == .tor }
+        let unavailable = blacklistVotes.filter { $0.outcome == .unavailable }
         let checked = blacklistVotes.filter { $0.outcome != .unavailable }
         let flaggedBL = checked.filter { $0.outcome == .flagged }
         let isTor = votes.contains { $0.category == .tor && $0.outcome == .flagged }
@@ -162,12 +163,12 @@ enum IPReputationProber {
             detail = "命中来源：\(flaggedNames.joined(separator: "、"))。建议更换更干净的独享/低滥用节点。"
         } else if flaggedBL.count == 1 {
             severity = .caution
-            headline = "单源轻微命中（1/\(checkedCount)）· 多数库干净"
-            detail = "仅 \(flaggedNames.joined(separator: "、")) 命中，其余 \(max(0, checkedCount - 1)) 个权威库全绿（单源易误报，可继续观察或按需换节点）。"
-        } else if checkedCount == 0 {
-            severity = .neutral
-            headline = "黑名单探测受限"
-            detail = "当前递归 DNS 拒绝了全部 DNSBL 查询，未产生负面判定。"
+            headline = "单源轻微命中（1/\(checkedCount)）"
+            detail = "命中来源：\(flaggedNames.joined(separator: "、"))。"
+        } else if checkedCount == 0 || !unavailable.isEmpty {
+            severity = .unconfirmed
+            headline = "无法确认 · 黑名单探测未完成"
+            detail = "已完成的来源未发现命中。"
         } else if !hostingVotes.isEmpty {
             severity = .ok
             headline = "权威黑名单全绿（0/\(checkedCount) 命中）· 云/机房段"
@@ -180,6 +181,10 @@ enum IPReputationProber {
             detail = "已检 \(checkedCount) 个权威黑名单与 Tor 库均未命中（\(checked.map(\.source).joined(separator: " / "))）\(pblNote)。"
         }
 
+        let coverage = "已完成 \(checkedCount)/\(blacklistVotes.count) 个来源"
+        let failures = unavailable.map { "\($0.source)：\($0.detail ?? "查询失败")" }.joined(separator: "；")
+        let coverageDetail = failures.isEmpty ? coverage : "\(coverage)。\(failures)"
+
         return IPReputationReport(
             ip: ip,
             votes: votes,
@@ -190,8 +195,37 @@ enum IPReputationProber {
             hostingSignals: hostingVotes.count,
             severity: severity,
             headline: headline,
-            detail: detail
+            detail: "\(coverageDetail)。\(checkedCount == 0 ? "" : detail)"
         )
+    }
+
+    enum LookupResult: Sendable {
+        case answered([String])
+        case unavailable(String)
+
+        static func dnsResponse(_ code: DNSServiceErrorType, addresses: [String]) -> Self {
+            switch Int(code) {
+            case kDNSServiceErr_NoError:
+                return .answered(addresses)
+            case kDNSServiceErr_NoSuchName, kDNSServiceErr_NoSuchRecord:
+                return .answered([])
+            case kDNSServiceErr_Timeout:
+                return .unavailable("查询超时")
+            default:
+                return .unavailable("DNS 查询失败（\(code)）")
+            }
+        }
+
+        func vote(using classify: ([String]) -> ReputationVote) -> ReputationVote {
+            switch self {
+            case let .answered(addresses):
+                return classify(addresses)
+            case let .unavailable(reason):
+                let source = classify([])
+                return ReputationVote(id: source.id, source: source.source, category: source.category,
+                                      outcome: .unavailable, detail: reason)
+            }
+        }
     }
 
     static func probe(ip: String, geo: MultiSourceGeoReport?) async -> IPReputationReport? {
@@ -204,11 +238,11 @@ enum IPReputationProber {
         async let uceIPs = queryARecords(domain: "\(rev).dnsbl-1.uceprotect.net", timeout: 2.5)
 
         var votes: [ReputationVote] = [
-            classifySpamhausZen(returnIPs: await zenIPs),
-            classifySpamhausDrop(returnIPs: await dropIPs),
-            classifyTorExit(returnIPs: await torIPs),
-            classifyDroneBL(returnIPs: await droneIPs),
-            classifyUCEProtect(returnIPs: await uceIPs),
+            (await zenIPs).vote(using: classifySpamhausZen),
+            (await dropIPs).vote(using: classifySpamhausDrop),
+            (await torIPs).vote(using: classifyTorExit),
+            (await droneIPs).vote(using: classifyDroneBL),
+            (await uceIPs).vote(using: classifyUCEProtect),
         ]
 
         if let geo, geo.networkKind == .hosting {
@@ -227,36 +261,27 @@ enum IPReputationProber {
 
     // MARK: - Native dnssd A-record DNSBL Lookup
 
+    // Setup, DNS callbacks, and the timeout all run on the same serial queue.
     private final class AQueryContext: @unchecked Sendable {
-        let lock = NSLock()
         var results: [String] = []
-        var finished = false
         var serviceRef: DNSServiceRef?
         var timer: DispatchSourceTimer?
-        var continuation: CheckedContinuation<[String], Never>?
+        var continuation: CheckedContinuation<LookupResult, Never>?
         var selfRetention: Unmanaged<AQueryContext>?
 
-        func finish() {
-            var cont: CheckedContinuation<[String], Never>?
-            var ref: DNSServiceRef?
-            var retention: Unmanaged<AQueryContext>?
-            var out: [String] = []
-            lock.withLock {
-                guard !finished else { return }
-                finished = true
-                cont = continuation
-                continuation = nil
-                ref = serviceRef
-                serviceRef = nil
-                timer?.cancel()
-                timer = nil
-                retention = selfRetention
-                selfRetention = nil
-                out = results
+        func finish(code: DNSServiceErrorType) {
+            guard let continuation else { return }
+            self.continuation = nil
+            timer?.cancel()
+            timer = nil
+            if let serviceRef {
+                self.serviceRef = nil
+                DNSServiceRefDeallocate(serviceRef)
             }
-            if let ref { DNSServiceRefDeallocate(ref) }
+            let retention = selfRetention
+            selfRetention = nil
+            continuation.resume(returning: .dnsResponse(code, addresses: results))
             retention?.release()
-            cont?.resume(returning: out)
         }
     }
 
@@ -264,56 +289,59 @@ enum IPReputationProber {
         _, flags, _, errorCode, _, rrtype, _, rdlen, rdata, _, ctxPtr in
         guard let ctxPtr else { return }
         let ctx = Unmanaged<AQueryContext>.fromOpaque(ctxPtr).takeUnretainedValue()
-        if errorCode == kDNSServiceErr_NoError,
-           rrtype == UInt16(kDNSServiceType_A),
-           rdlen == 4,
-           let rdata {
-            let bytes = rdata.assumingMemoryBound(to: UInt8.self)
-            let ipStr = "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3])"
-            ctx.lock.withLock {
-                if !ctx.results.contains(ipStr) {
-                    ctx.results.append(ipStr)
-                }
-            }
+        guard errorCode == kDNSServiceErr_NoError else {
+            ctx.finish(code: errorCode)
+            return
         }
-        if errorCode != kDNSServiceErr_NoError || (flags & DNSServiceFlags(kDNSServiceFlagsMoreComing)) == 0 {
-            ctx.finish()
+        // ReturnIntermediates also reports CNAMEs. Keep waiting for the A record or a final negative answer.
+        guard rrtype == UInt16(kDNSServiceType_A), rdlen == 4, let rdata,
+              (flags & DNSServiceFlags(kDNSServiceFlagsAdd)) != 0 else { return }
+        let bytes = rdata.assumingMemoryBound(to: UInt8.self)
+        let ip = "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3])"
+        if !ctx.results.contains(ip) {
+            ctx.results.append(ip)
+        }
+        if (flags & DNSServiceFlags(kDNSServiceFlagsMoreComing)) == 0 {
+            ctx.finish(code: errorCode)
         }
     }
 
-    private static func queryARecords(domain: String, timeout: TimeInterval) async -> [String] {
+    private static func queryARecords(domain: String, timeout: TimeInterval) async -> LookupResult {
         await withCheckedContinuation { continuation in
             let queue = DispatchQueue(label: "local.claude-env-check.dnsbl.\(UUID().uuidString)")
-            let ctx = AQueryContext()
-            ctx.continuation = continuation
-            let retained = Unmanaged.passRetained(ctx)
-            ctx.selfRetention = retained
+            queue.async {
+                let ctx = AQueryContext()
+                ctx.continuation = continuation
+                let retained = Unmanaged.passRetained(ctx)
+                ctx.selfRetention = retained
 
-            var sdRef: DNSServiceRef?
-            let err = DNSServiceQueryRecord(
-                &sdRef,
-                0,
-                0,
-                domain,
-                UInt16(kDNSServiceType_A),
-                UInt16(kDNSServiceClass_IN),
-                Self.aQueryCallback,
-                retained.toOpaque()
-            )
-            guard err == kDNSServiceErr_NoError, let sdRef else {
-                ctx.finish()
-                return
+                var sdRef: DNSServiceRef?
+                let err = DNSServiceQueryRecord(
+                    &sdRef,
+                    DNSServiceFlags(kDNSServiceFlagsReturnIntermediates),
+                    0,
+                    domain,
+                    UInt16(kDNSServiceType_A),
+                    UInt16(kDNSServiceClass_IN),
+                    Self.aQueryCallback,
+                    retained.toOpaque()
+                )
+                guard err == kDNSServiceErr_NoError, let sdRef else {
+                    ctx.finish(code: err == kDNSServiceErr_NoError ? DNSServiceErrorType(kDNSServiceErr_Unknown) : err)
+                    return
+                }
+                ctx.serviceRef = sdRef
+                let dispatchError = DNSServiceSetDispatchQueue(sdRef, queue)
+                guard dispatchError == kDNSServiceErr_NoError else {
+                    ctx.finish(code: dispatchError)
+                    return
+                }
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + timeout)
+                timer.setEventHandler { ctx.finish(code: DNSServiceErrorType(kDNSServiceErr_Timeout)) }
+                ctx.timer = timer
+                timer.resume()
             }
-            ctx.lock.withLock { ctx.serviceRef = sdRef }
-            guard DNSServiceSetDispatchQueue(sdRef, queue) == kDNSServiceErr_NoError else {
-                ctx.finish()
-                return
-            }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler { ctx.finish() }
-            ctx.lock.withLock { ctx.timer = timer }
-            timer.resume()
         }
     }
 }

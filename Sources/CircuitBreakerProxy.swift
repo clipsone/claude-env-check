@@ -14,6 +14,10 @@ enum UpstreamProxyProtocol: String, Codable, Sendable {
     }
 }
 
+enum GuardClient: String, CaseIterable, Sendable {
+    case code, desktop, browser
+}
+
 enum BreakerGateState: Equatable, Sendable {
     case open(exitIP: String?, countryCode: String?)
     case tripped(reason: String)
@@ -73,45 +77,86 @@ final class CircuitBreakerProxy: @unchecked Sendable {
 
     private final class TunnelPair: @unchecked Sendable {
         let client: NWConnection
-        let upstream: NWConnection?
-        init(client: NWConnection, upstream: NWConnection?) {
+        let upstream: NWConnection
+        var route: GuardClient?
+
+        init(client: NWConnection, upstream: NWConnection, route: GuardClient?) {
             self.client = client
             self.upstream = upstream
+            self.route = route
         }
         func cancel() {
             client.cancel()
-            upstream?.cancel()
+            upstream.cancel()
         }
+    }
+
+    private struct AdmittedTunnel {
+        let id: UUID
+        let upstream: NWConnection
+        let upstreamPort: Int
+        let upstreamProtocol: UpstreamProxyProtocol
+        let exitIP: String?
+        let exitCountry: String?
+    }
+
+    private enum Admission {
+        case admitted(AdmittedTunnel, count: Int)
+        case blocked(String)
+        case invalidUpstream
+        case stopped
     }
 
     private let queue = DispatchQueue(label: "local.claude-environment-check.circuit-breaker", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
     private var boundPort: Int?
+    private var clientListeners: [GuardClient: NWListener] = [:]
+    private var verifiedClients: Set<GuardClient> = []
     private var upstreamPort: Int = 0
     private var upstreamProtocol: UpstreamProxyProtocol = .httpConnect
     private var gateState: BreakerGateState = .tripped(reason: "尚未完成出口校验")
     private var activeTunnels: [UUID: TunnelPair] = [:]
-    private var isStopped = false
 
     private let onAudit: AuditHandler
     private let onTunnelCountChange: TunnelCountHandler
     private let onUpstreamFailure: UpstreamFailureHandler
+    private let onClientVerificationChange: @Sendable () -> Void
 
     init(
         onAudit: @escaping AuditHandler,
         onTunnelCountChange: @escaping TunnelCountHandler = { _ in },
-        onUpstreamFailure: @escaping UpstreamFailureHandler = { _ in }
+        onUpstreamFailure: @escaping UpstreamFailureHandler = { _ in },
+        onClientVerificationChange: @escaping @Sendable () -> Void = {}
     ) {
         self.onAudit = onAudit
         self.onTunnelCountChange = onTunnelCountChange
         self.onUpstreamFailure = onUpstreamFailure
+        self.onClientVerificationChange = onClientVerificationChange
     }
 
     var listeningPort: Int? {
         lock.lock()
         defer { lock.unlock() }
         return boundPort
+    }
+
+    func clientPort(_ client: GuardClient) -> Int? {
+        lock.withLock { clientListeners[client]?.port.map { Int($0.rawValue) } }
+    }
+
+    var observedClients: Set<GuardClient> {
+        lock.withLock { verifiedClients }
+    }
+
+    func resetClientVerification(_ client: GuardClient) {
+        let changed = lock.withLock {
+            for tunnel in activeTunnels.values where tunnel.route == client {
+                tunnel.route = nil
+            }
+            return verifiedClients.remove(client) != nil
+        }
+        if changed { onClientVerificationChange() }
     }
 
     var currentGateState: BreakerGateState {
@@ -126,13 +171,16 @@ final class CircuitBreakerProxy: @unchecked Sendable {
 
         lock.lock()
         gateState = newState
-        if case .tripped = newState, !activeTunnels.isEmpty {
+        let verificationChanged = !newState.isOpen && !verifiedClients.isEmpty
+        if !newState.isOpen {
+            verifiedClients.removeAll()
             tunnelsToKill = Array(activeTunnels.values)
             activeTunnels.removeAll()
-            countChanged = true
+            countChanged = !tunnelsToKill.isEmpty
         }
         lock.unlock()
 
+        if verificationChanged { onClientVerificationChange() }
         for tunnel in tunnelsToKill {
             tunnel.cancel()
         }
@@ -152,7 +200,9 @@ final class CircuitBreakerProxy: @unchecked Sendable {
         preferredPort: Int = 17899,
         upstreamPort: Int,
         upstreamProtocol: UpstreamProxyProtocol = .httpConnect,
-        initialState: BreakerGateState
+        initialState: BreakerGateState,
+        clientEndpoints: Bool = false,
+        codePort: Int? = nil
     ) async throws -> Int {
         guard (1...65535).contains(upstreamPort) else {
             throw CircuitBreakerError.invalidUpstreamPort
@@ -160,7 +210,6 @@ final class CircuitBreakerProxy: @unchecked Sendable {
         stop()
 
         lock.withLock {
-            self.isStopped = false
             self.upstreamPort = upstreamPort
             self.upstreamProtocol = upstreamProtocol
             self.gateState = initialState
@@ -175,44 +224,65 @@ final class CircuitBreakerProxy: @unchecked Sendable {
 
         var lastError: Error = CircuitBreakerError.noAvailablePort
         for port in candidates {
+            let bound: UInt16
             do {
-                let bound = try await bindListener(port: UInt16(port))
-                lock.withLock {
-                    self.boundPort = Int(bound)
-                }
-                return Int(bound)
+                bound = try await bindListener(port: UInt16(port))
             } catch {
                 lastError = error
+                continue
             }
+            if clientEndpoints {
+                do {
+                    if let codePort, codePort == port {
+                        throw CircuitBreakerError.listenerFailed("Claude Code 守护端口与通用端口冲突")
+                    }
+                    for client in GuardClient.allCases {
+                        let requestedPort = client == .code ? codePort ?? 0 : 0
+                        guard let port = UInt16(exactly: requestedPort) else {
+                            throw CircuitBreakerError.invalidUpstreamPort
+                        }
+                        _ = try await bindListener(port: port, for: client)
+                    }
+                } catch {
+                    stop()
+                    throw error
+                }
+            }
+            return Int(bound)
         }
         throw lastError
     }
 
     func stop() {
         lock.lock()
-        isStopped = true
-        let currentListener = listener
+        let listeners = Array(clientListeners.values) + [listener].compactMap { $0 }
         listener = nil
         boundPort = nil
+        clientListeners.removeAll()
+        let verificationChanged = !verifiedClients.isEmpty
+        verifiedClients.removeAll()
         let tunnels = Array(activeTunnels.values)
         activeTunnels.removeAll()
         lock.unlock()
 
-        currentListener?.newConnectionHandler = nil
-        currentListener?.stateUpdateHandler = nil
-        currentListener?.cancel()
+        for listener in listeners {
+            listener.newConnectionHandler = nil
+            listener.stateUpdateHandler = nil
+            listener.cancel()
+        }
         for tunnel in tunnels {
             tunnel.cancel()
         }
+        if verificationChanged { onClientVerificationChange() }
         onTunnelCountChange(0)
     }
 
-    private func bindListener(port: UInt16) async throws -> UInt16 {
+    private func bindListener(port: UInt16, for route: GuardClient? = nil) async throws -> UInt16 {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: .ipv4(.loopback),
-            port: NWEndpoint.Port(rawValue: port)!
+            port: port == 0 ? .any : NWEndpoint.Port(rawValue: port)!
         )
         let nwListener = try NWListener(using: params)
 
@@ -224,8 +294,18 @@ final class CircuitBreakerProxy: @unchecked Sendable {
                 case .ready:
                     guard once.claim() else { return }
                     let actualPort = nwListener.port?.rawValue ?? port
-                    self?.lock.withLock {
-                        self?.listener = nwListener
+                    guard let self, actualPort != 0 else {
+                        nwListener.cancel()
+                        continuation.resume(throwing: CircuitBreakerError.listenerFailed("无法确认监听端口"))
+                        return
+                    }
+                    self.lock.withLock {
+                        if let route {
+                            self.clientListeners[route] = nwListener
+                        } else {
+                            self.listener = nwListener
+                            self.boundPort = Int(actualPort)
+                        }
                     }
                     continuation.resume(returning: actualPort)
                 case .failed(let err):
@@ -242,8 +322,12 @@ final class CircuitBreakerProxy: @unchecked Sendable {
                 }
             }
 
-            nwListener.newConnectionHandler = { [weak self] connection in
-                self?.handleIncomingConnection(connection)
+            nwListener.newConnectionHandler = { [weak self, weak nwListener] connection in
+                guard let self, let nwListener else {
+                    connection.cancel()
+                    return
+                }
+                self.handleIncomingConnection(connection, from: nwListener)
             }
 
             nwListener.start(queue: queue)
@@ -252,7 +336,7 @@ final class CircuitBreakerProxy: @unchecked Sendable {
 
     // MARK: - Client Connection Handling
 
-    private func handleIncomingConnection(_ client: NWConnection) {
+    private func handleIncomingConnection(_ client: NWConnection, from sourceListener: NWListener) {
         guard isLoopbackEndpoint(client.endpoint) else {
             client.cancel()
             return
@@ -267,12 +351,14 @@ final class CircuitBreakerProxy: @unchecked Sendable {
             case .failure:
                 client.cancel()
             case let .success((headerData, trailingData)):
-                self.dispatchClientRequest(client: client, headerData: headerData, trailingData: trailingData)
+                self.dispatchClientRequest(client: client, from: sourceListener, headerData: headerData, trailingData: trailingData)
             }
         }
     }
 
-    private func dispatchClientRequest(client: NWConnection, headerData: Data, trailingData: Data) {
+    private func dispatchClientRequest(
+        client: NWConnection, from sourceListener: NWListener, headerData: Data, trailingData: Data
+    ) {
         let startedAt = Date()
         let startInstant = ContinuousClock.now
 
@@ -310,18 +396,12 @@ final class CircuitBreakerProxy: @unchecked Sendable {
             return
         }
 
-        // Circuit-breaker check
-        let snapshotGate: BreakerGateState
-        let currentUpstreamPort: Int
-        let currentUpstreamProto: UpstreamProxyProtocol
-        lock.lock()
-        snapshotGate = gateState
-        currentUpstreamPort = upstreamPort
-        currentUpstreamProto = upstreamProtocol
-        lock.unlock()
-
-        switch snapshotGate {
-        case .tripped(let reason):
+        switch admit(client, from: sourceListener) {
+        case .stopped:
+            client.cancel()
+        case .invalidUpstream:
+            sendSimpleHTTPResponse(client: client, status: "502 Bad Gateway", body: "Invalid upstream port.\n")
+        case .blocked(let reason):
             let body = "EnvGuard Circuit Breaker Tripped: \(reason)\n"
             sendSimpleHTTPResponse(
                 client: client,
@@ -345,33 +425,28 @@ final class CircuitBreakerProxy: @unchecked Sendable {
             )
             return
 
-        case let .open(exitIP, exitCountry):
+        case let .admitted(tunnel, count):
+            onTunnelCountChange(count)
             if parsed.method == "CONNECT" {
                 handleConnectTunnel(
                     client: client,
+                    tunnel: tunnel,
                     host: parsed.host,
                     port: parsed.port,
                     trailingClientBytes: trailingData,
-                    upstreamPort: currentUpstreamPort,
-                    upstreamProtocol: currentUpstreamProto,
                     startedAt: startedAt,
                     startInstant: startInstant,
-                    isClaude: isClaude,
-                    exitIP: exitIP,
-                    exitCountry: exitCountry
+                    isClaude: isClaude
                 )
             } else {
                 handlePlainHTTPForward(
                     client: client,
+                    tunnel: tunnel,
                     parsed: parsed,
                     rawRequest: headerData + trailingData,
-                    upstreamPort: currentUpstreamPort,
-                    upstreamProtocol: currentUpstreamProto,
                     startedAt: startedAt,
                     startInstant: startInstant,
-                    isClaude: isClaude,
-                    exitIP: exitIP,
-                    exitCountry: exitCountry
+                    isClaude: isClaude
                 )
             }
         }
@@ -410,24 +485,17 @@ final class CircuitBreakerProxy: @unchecked Sendable {
 
     private func handleConnectTunnel(
         client: NWConnection,
+        tunnel: AdmittedTunnel,
         host: String,
         port: Int,
         trailingClientBytes: Data,
-        upstreamPort: Int,
-        upstreamProtocol: UpstreamProxyProtocol,
         startedAt: Date,
         startInstant: ContinuousClock.Instant,
-        isClaude: Bool,
-        exitIP: String?,
-        exitCountry: String?
+        isClaude: Bool
     ) {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(upstreamPort)) else {
-            sendSimpleHTTPResponse(client: client, status: "502 Bad Gateway", body: "Invalid upstream port.\n")
-            return
-        }
-
-        let upstream = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
-        let tunnelID = registerTunnel(client: client, upstream: upstream)
+        let (tunnelID, upstream) = (tunnel.id, tunnel.upstream)
+        let (upstreamPort, upstreamProtocol) = (tunnel.upstreamPort, tunnel.upstreamProtocol)
+        let (exitIP, exitCountry) = (tunnel.exitIP, tunnel.exitCountry)
         let handshake = OnceFlag()
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -454,12 +522,7 @@ final class CircuitBreakerProxy: @unchecked Sendable {
                 upstream.cancel()
                 return
             }
-            if !self.currentGateState.isOpen {
-                self.unregisterTunnel(tunnelID)
-                upstream.cancel()
-                self.sendSimpleHTTPResponse(client: client, status: "503 Service Unavailable", body: "Breaker tripped during handshake.\n")
-                return
-            }
+            guard self.lock.withLock({ self.activeTunnels[tunnelID] != nil }) else { return }
             let established = Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
             client.send(content: established, completion: .contentProcessed { clientSendErr in
                 if clientSendErr != nil {
@@ -579,31 +642,29 @@ final class CircuitBreakerProxy: @unchecked Sendable {
                 )
                 self.onUpstreamFailure("无法连接上游代理 127.0.0.1:\(upstreamPort)")
 
+            case .cancelled:
+                _ = handshake.claim()
             default:
                 break
             }
         }
-        upstream.start(queue: queue)
+        if !startUpstream(for: tunnel) {
+            _ = handshake.claim()
+        }
     }
 
     private func handlePlainHTTPForward(
         client: NWConnection,
+        tunnel: AdmittedTunnel,
         parsed: ParsedProxyRequest,
         rawRequest: Data,
-        upstreamPort: Int,
-        upstreamProtocol: UpstreamProxyProtocol,
         startedAt: Date,
         startInstant: ContinuousClock.Instant,
-        isClaude: Bool,
-        exitIP: String?,
-        exitCountry: String?
+        isClaude: Bool
     ) {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(upstreamPort)) else {
-            sendSimpleHTTPResponse(client: client, status: "502 Bad Gateway", body: "Invalid upstream port.\n")
-            return
-        }
-        let upstream = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
-        let tunnelID = registerTunnel(client: client, upstream: upstream)
+        let (tunnelID, upstream) = (tunnel.id, tunnel.upstream)
+        let upstreamProtocol = tunnel.upstreamProtocol
+        let (exitIP, exitCountry) = (tunnel.exitIP, tunnel.exitCountry)
         let connectOnce = OnceFlag()
 
         upstream.stateUpdateHandler = { [weak self] state in
@@ -678,7 +739,7 @@ final class CircuitBreakerProxy: @unchecked Sendable {
                 break
             }
         }
-        upstream.start(queue: queue)
+        _ = startUpstream(for: tunnel)
     }
 
     // MARK: - Pure Swift RFC 1928 SOCKS5 Upstream Handshake
@@ -913,6 +974,10 @@ final class CircuitBreakerProxy: @unchecked Sendable {
             )
         }
 
+        let confirmForwarding: @Sendable () -> Void = { [weak self] in
+            if isClaude { self?.confirmClientForwarding(tunnelID) }
+        }
+
         if !initialToUpstream.isEmpty {
             stats.lock.lock()
             stats.bytesUp += Int64(initialToUpstream.count)
@@ -926,12 +991,12 @@ final class CircuitBreakerProxy: @unchecked Sendable {
             stats.bytesDown += Int64(initialToClient.count)
             stats.lock.unlock()
             client.send(content: initialToClient, completion: .contentProcessed { err in
-                if err != nil { finalize() }
+                if err == nil { confirmForwarding() } else { finalize() }
             })
         }
 
         pump(from: client, to: upstream, isUpload: true, stats: stats, onClose: finalize)
-        pump(from: upstream, to: client, isUpload: false, stats: stats, onClose: finalize)
+        pump(from: upstream, to: client, isUpload: false, stats: stats, onForwarded: confirmForwarding, onClose: finalize)
     }
 
     private func pump(
@@ -939,6 +1004,7 @@ final class CircuitBreakerProxy: @unchecked Sendable {
         to destination: NWConnection,
         isUpload: Bool,
         stats: RelayStats,
+        onForwarded: (@Sendable () -> Void)? = nil,
         onClose: @escaping @Sendable () -> Void
     ) {
         source.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
@@ -956,10 +1022,11 @@ final class CircuitBreakerProxy: @unchecked Sendable {
                 stats.lock.unlock()
 
                 destination.send(content: data, completion: .contentProcessed { sendErr in
+                    if sendErr == nil { onForwarded?() }
                     if sendErr != nil || isComplete || error != nil {
                         onClose()
                     } else {
-                        self.pump(from: source, to: destination, isUpload: isUpload, stats: stats, onClose: onClose)
+                        self.pump(from: source, to: destination, isUpload: isUpload, stats: stats, onForwarded: onForwarded, onClose: onClose)
                     }
                 })
                 return
@@ -967,7 +1034,7 @@ final class CircuitBreakerProxy: @unchecked Sendable {
             if isComplete || error != nil {
                 onClose()
             } else {
-                self.pump(from: source, to: destination, isUpload: isUpload, stats: stats, onClose: onClose)
+                self.pump(from: source, to: destination, isUpload: isUpload, stats: stats, onForwarded: onForwarded, onClose: onClose)
             }
         }
     }
@@ -1036,14 +1103,43 @@ final class CircuitBreakerProxy: @unchecked Sendable {
         })
     }
 
-    private func registerTunnel(client: NWConnection, upstream: NWConnection?) -> UUID {
-        let id = UUID()
-        lock.lock()
-        activeTunnels[id] = TunnelPair(client: client, upstream: upstream)
-        let count = activeTunnels.count
-        lock.unlock()
-        onTunnelCountChange(count)
-        return id
+    private func admit(_ client: NWConnection, from sourceListener: NWListener) -> Admission {
+        lock.withLock {
+            let route = clientListeners.first { $0.value === sourceListener }?.key
+            guard listener === sourceListener || route != nil else { return .stopped }
+            switch gateState {
+            case let .tripped(reason):
+                return .blocked(reason)
+            case let .open(exitIP, exitCountry):
+                guard let port = UInt16(exactly: upstreamPort),
+                      let endpoint = NWEndpoint.Port(rawValue: port) else {
+                    return .invalidUpstream
+                }
+                // Register the upstream before starting it so a trip can cancel it during connection setup.
+                let upstream = NWConnection(host: .ipv4(.loopback), port: endpoint, using: .tcp)
+                let id = UUID()
+                activeTunnels[id] = TunnelPair(client: client, upstream: upstream, route: route)
+                let tunnel = AdmittedTunnel(id: id, upstream: upstream, upstreamPort: upstreamPort,
+                                            upstreamProtocol: upstreamProtocol, exitIP: exitIP, exitCountry: exitCountry)
+                return .admitted(tunnel, count: activeTunnels.count)
+            }
+        }
+    }
+
+    private func confirmClientForwarding(_ tunnelID: UUID) {
+        let changed = lock.withLock {
+            guard gateState.isOpen, let route = activeTunnels[tunnelID]?.route else { return false }
+            return verifiedClients.insert(route).inserted
+        }
+        if changed { onClientVerificationChange() }
+    }
+
+    private func startUpstream(for tunnel: AdmittedTunnel) -> Bool {
+        lock.withLock {
+            guard activeTunnels[tunnel.id] != nil else { return false }
+            tunnel.upstream.start(queue: queue)
+            return true
+        }
     }
 
     private func unregisterTunnel(_ id: UUID) {
