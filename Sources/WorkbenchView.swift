@@ -9,6 +9,8 @@ final class WorkbenchController: ObservableObject {
     @Published var selectedBrowserID: String = ""
     @Published var browserStartURL: String = "https://claude.ai"
     @Published private(set) var runningBrowserName: String?
+    @Published private(set) var browserProxyPort: Int?
+    @Published private(set) var desktopProxyPorts: Set<Int> = []
     @Published private(set) var selectedProfileBytes: Int64 = 0
     @Published private(set) var browserNote: String?
     @Published private(set) var browserIssue: String?
@@ -37,6 +39,7 @@ final class WorkbenchController: ObservableObject {
     @Published var copiedShellAlias: Bool = false
 
     private var trackedBrowserProcess: Process?
+    private var trackedDesktopProcesses: [Int32: (process: Process, port: Int)] = [:]
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.updateRepoKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -120,7 +123,9 @@ final class WorkbenchController: ObservableObject {
         selectedProfileBytes = IsolatedBrowserLauncher.profileSizeBytes(browserID: browser.id)
     }
 
-    func launchIsolatedBrowser(proxyPort: Int?, countryCode: String?, geoTimeZone: String?) {
+    func launchIsolatedBrowser(
+        guardEngine: ProtectionGuardEngine, fallbackPort: Int?, countryCode: String?, geoTimeZone: String?
+    ) {
         browserIssue = nil
         browserNote = nil
         guard let browser = selectedBrowser else {
@@ -131,6 +136,13 @@ final class WorkbenchController: ObservableObject {
             browserNote = "隔离浏览器（\(runningBrowserName ?? browser.name)）已在运行中。"
             return
         }
+        let guardPort = guardEngine.clientGuardPort(.browser)
+        guard !guardEngine.isGuardProxyRunning || guardPort != nil else {
+            browserIssue = "工作台浏览器的守护入口尚未就绪。"
+            return
+        }
+        let proxyPort = guardPort ?? fallbackPort
+        guardEngine.resetClientVerification(.browser)
         let spec = IsolatedBrowserLauncher.buildLaunchSpec(
             browser: browser,
             proxyPort: proxyPort,
@@ -142,11 +154,15 @@ final class WorkbenchController: ObservableObject {
             let proc = try IsolatedBrowserLauncher.launch(spec: spec)
             trackedBrowserProcess = proc
             runningBrowserName = browser.name
-            proc.terminationHandler = { [weak self] _ in
+            browserProxyPort = proc.isRunning ? guardPort : nil
+            proc.terminationHandler = { [weak self] process in
+                let pid = process.processIdentifier
                 Task { @MainActor in
-                    self?.trackedBrowserProcess = nil
-                    self?.runningBrowserName = nil
-                    self?.refreshSelectedProfileSize()
+                    guard let self, self.trackedBrowserProcess?.processIdentifier == pid else { return }
+                    self.trackedBrowserProcess = nil
+                    self.browserProxyPort = nil
+                    self.runningBrowserName = nil
+                    self.refreshSelectedProfileSize()
                 }
             }
             var flagsDesc: [String] = ["禁用 QUIC", "防 WebRTC 泄漏", "无提示条"]
@@ -238,19 +254,43 @@ final class WorkbenchController: ObservableObject {
         }
     }
 
-    func launchDesktopAligned(proxyPort: Int?, countryCode: String?, geoTimeZone: String?) async {
+    func launchDesktopAligned(
+        guardEngine: ProtectionGuardEngine, fallbackPort: Int?, countryCode: String?, geoTimeZone: String?
+    ) async {
         desktopIssue = nil
         desktopNote = nil
         await refreshDesktop()
         guard let inv = desktopInventory else { return }
+        let guardPort = guardEngine.clientGuardPort(.desktop)
+        guard !guardEngine.isGuardProxyRunning || guardPort != nil else {
+            desktopIssue = "Claude Desktop 的守护入口尚未就绪。"
+            return
+        }
+        let proxyPort = guardPort ?? fallbackPort
+        if let guardPort, !desktopProxyPorts.contains(guardPort) {
+            guardEngine.resetClientVerification(.desktop)
+        }
         do {
-            _ = try ClaudeDesktopManager.launchAligned(
+            let process = try ClaudeDesktopManager.launchAligned(
                 inventory: inv,
                 proxyPort: proxyPort,
                 countryCode: countryCode,
                 geoTimeZone: geoTimeZone,
                 useIsolatedProfile: desktopUseIsolatedProfile
             )
+            if let guardPort, process.isRunning {
+                trackedDesktopProcesses[process.processIdentifier] = (process, guardPort)
+                desktopProxyPorts.insert(guardPort)
+                process.terminationHandler = { [weak self] process in
+                    let pid = process.processIdentifier
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.trackedDesktopProcesses.removeValue(forKey: pid)
+                        self.desktopProxyPorts = Set(self.trackedDesktopProcesses.values.map(\.port))
+                        await self.refreshDesktop()
+                    }
+                }
+            }
             var notes: [String] = ["禁 QUIC", "防 WebRTC"]
             if let port = proxyPort { notes.append("全链路代理 127.0.0.1:\(String(port))") }
             if let cc = countryCode {
@@ -332,7 +372,7 @@ struct WorkbenchView: View {
     // MARK: - 1. Isolated Browser Workbench
 
     private var isolatedBrowserCard: some View {
-        let effectivePort = guardEngine.guardPort ?? activeProxyPort
+        let effectivePort = guardEngine.clientGuardPort(.browser) ?? activeProxyPort
         let country = guardEngine.lastVerifiedCountry ?? exitCountryCode
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -361,19 +401,28 @@ struct WorkbenchView: View {
                     .foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 12) {
-                    Picker("浏览器", selection: Binding(
-                        get: { workbench.selectedBrowserID },
-                        set: {
-                            workbench.selectedBrowserID = $0
-                            workbench.refreshSelectedProfileSize()
+                    Menu {
+                        Picker("浏览器", selection: Binding(
+                            get: { workbench.selectedBrowserID },
+                            set: {
+                                workbench.selectedBrowserID = $0
+                                workbench.refreshSelectedProfileSize()
+                            }
+                        )) {
+                            ForEach(workbench.browsers) { browser in
+                                Text("\(browser.name)\(browser.version.map { " (\($0))" } ?? "")")
+                                    .tag(browser.id)
+                            }
                         }
-                    )) {
-                        ForEach(workbench.browsers) { b in
-                            Text("\(b.name)\(b.version.map { " (\($0))" } ?? "")").tag(b.id)
-                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Text(workbench.selectedBrowser?.name ?? "选择浏览器")
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .labelsHidden()
+                    .menuStyle(.borderedButton)
                     .frame(width: 220)
+                    .accessibilityLabel("浏览器")
+                    .accessibilityValue(workbench.selectedBrowser?.name ?? "未选择")
 
                     TextField("起始地址", text: $workbench.browserStartURL)
                         .textFieldStyle(.roundedBorder)
@@ -388,7 +437,8 @@ struct WorkbenchView: View {
                     } else {
                         Button {
                             workbench.launchIsolatedBrowser(
-                                proxyPort: effectivePort,
+                                guardEngine: guardEngine,
+                                fallbackPort: activeProxyPort,
                                 countryCode: country,
                                 geoTimeZone: exitTimeZone
                             )
@@ -437,7 +487,6 @@ struct WorkbenchView: View {
     // MARK: - 2. macOS Claude Desktop Alignment & Safe Trash Cleanup
 
     private var claudeDesktopCard: some View {
-        let effectivePort = guardEngine.guardPort ?? activeProxyPort
         let country = guardEngine.lastVerifiedCountry ?? exitCountryCode
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -471,7 +520,8 @@ struct WorkbenchView: View {
                         Button {
                             Task {
                                 await workbench.launchDesktopAligned(
-                                    proxyPort: effectivePort,
+                                    guardEngine: guardEngine,
+                                    fallbackPort: activeProxyPort,
                                     countryCode: country,
                                     geoTimeZone: exitTimeZone
                                 )

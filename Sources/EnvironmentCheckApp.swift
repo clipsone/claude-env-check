@@ -135,16 +135,17 @@ private final class CheckModel: ObservableObject {
     }
 
     var effectiveProbeRoute: ProbeRoute {
+        let probePort = guardEngine.isGuardProxyRunning ? guardEngine.guardPort : guardEngine.activeSettingsPort
         switch routePreference {
         case .system:
             return .system
         case .proxy:
-            if let active = guardEngine.activeSettingsPort { return .localProxy(active) }
+            if let probePort { return .localProxy(probePort) }
             if let manual = Clash.validPort(guardEngine.portOverride) { return .localProxy(manual) }
             if let detected = guardEngine.detectedPort { return .localProxy(detected) }
             return .system
         case .auto:
-            if let active = guardEngine.activeSettingsPort { return .localProxy(active) }
+            if let probePort { return .localProxy(probePort) }
             return .system
         }
     }
@@ -541,24 +542,22 @@ private struct CheckView: View {
                 .disabled(model.scanning)
             }
 
-            HStack(spacing: 12) {
-                Picker("工作页", selection: $model.page) {
-                    ForEach(CheckPage.allCases) { option in
-                        if option == .audit && guardEngine.auditStats.blocked > 0 {
-                            Text("\(option.rawValue) (\(guardEngine.auditStats.blocked))").tag(option)
-                        } else if option == .symbiosis && violationCount > 0 {
-                            Text("\(option.rawValue) (!\(violationCount))").tag(option)
-                        } else {
-                            Text(option.rawValue).tag(option)
-                        }
+            Picker("工作页", selection: $model.page) {
+                ForEach(CheckPage.allCases) { option in
+                    if option == .audit && guardEngine.auditStats.blocked > 0 {
+                        Text("\(option.rawValue) (\(guardEngine.auditStats.blocked))").tag(option)
+                    } else if option == .symbiosis && violationCount > 0 {
+                        Text("\(option.rawValue) (!\(violationCount))").tag(option)
+                    } else {
+                        Text(option.rawValue).tag(option)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 470)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize(horizontal: true, vertical: false)
 
-                Divider().frame(height: 16)
-
+            HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Text("联网路径")
                         .font(.callout)
@@ -614,6 +613,7 @@ private struct CheckView: View {
         return VStack(alignment: .leading, spacing: 18) {
             verdictBanner(verdict)
             protectionSection
+            clientGuardStatusSection
 
             VStack(alignment: .leading, spacing: 10) {
                 sectionTitle("核心联网实测", icon: "antenna.radiowaves.left.and.right")
@@ -656,6 +656,81 @@ private struct CheckView: View {
         }
     }
 
+    private var clientGuardStatusSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                sectionTitle("客户端守卫状态", icon: "point.3.connected.trianglepath.dotted")
+                Spacer()
+                Button("打开工作台") { model.page = .workbench }
+                    .buttonStyle(.link)
+                    .font(.callout)
+            }
+            clientGuardRow(
+                "Claude Code", client: .code, configured: guardEngine.isCodeGuardConfigured,
+                setup: "启动熔断守卫后重新打开 Claude Code"
+            )
+            Divider()
+            clientGuardRow(
+                "Claude Desktop", client: .desktop,
+                configured: guardEngine.clientGuardPort(.desktop).map(workbench.desktopProxyPorts.contains) ?? false,
+                setup: "在工作台选择「对齐环境启动 Desktop」"
+            )
+            Divider()
+            clientGuardRow(
+                "工作台浏览器", client: .browser,
+                configured: workbench.browserProxyPort.map { $0 == guardEngine.clientGuardPort(.browser) } ?? false,
+                setup: "在工作台启动隔离浏览器"
+            )
+        }
+        .padding(14)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+        .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary) }
+    }
+
+    private func clientGuardRow(
+        _ name: String, client: GuardClient, configured: Bool, setup: String
+    ) -> some View {
+        let status: String
+        let detail: String
+        let color: Color
+        if !configured {
+            status = "未配置"
+            detail = guardEngine.isGuardProxyRunning ? setup : "先启动熔断守卫"
+            color = .secondary
+        } else if case .tripped = guardEngine.phase {
+            status = "待验证"
+            detail = "守卫已熔断，恢复后等待新连接"
+            color = .orange
+        } else if guardEngine.observedGuardClients.contains(client) {
+            status = "已验证"
+            detail = "已观察到 Claude 流量经该客户端入口转发"
+            color = .teal
+        } else {
+            status = "待验证"
+            detail = client == .code && guardEngine.activeSettingsPort != guardEngine.clientGuardPort(.code)
+                ? "沿用旧版端口，重开守卫后可单独验证"
+                : "已配置守卫路径，等待 Claude 流量"
+            color = .orange
+        }
+        return HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text(name)
+                    .font(.callout.weight(.medium))
+                Text(status)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(color)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            Spacer(minLength: 8)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
+    }
+
     private func verdictBanner(_ verdict: EnvironmentVerdict) -> some View {
         let accent = verdictColor(verdict.level)
         return VStack(alignment: .leading, spacing: 12) {
@@ -676,6 +751,7 @@ private struct CheckView: View {
                     if verdict.okCount > 0 { counterPill("通过 \(verdict.okCount)", color: .teal) }
                     if verdict.cautionCount > 0 { counterPill("注意 \(verdict.cautionCount)", color: .orange) }
                     if verdict.dangerCount > 0 { counterPill("高危 \(verdict.dangerCount)", color: .red) }
+                    if verdict.unconfirmedCount > 0 { counterPill("无法确认 \(verdict.unconfirmedCount)", color: .orange) }
                     if verdict.pendingCount > 0 { counterPill("待测 \(verdict.pendingCount)", color: .secondary) }
                 }
             }
@@ -1446,6 +1522,7 @@ private struct CheckView: View {
         case .ok: return "checkmark.circle.fill"
         case .caution: return "exclamationmark.triangle.fill"
         case .danger: return "xmark.octagon.fill"
+        case .unconfirmed: return "questionmark.circle"
         case .neutral: return reading.state == .unavailable ? "questionmark.circle" : "circle.fill"
         }
     }
@@ -1454,7 +1531,7 @@ private struct CheckView: View {
         if reading.state == .pending { return .secondary }
         switch reading.severity {
         case .ok: return .teal
-        case .caution: return .orange
+        case .caution, .unconfirmed: return .orange
         case .danger: return .red
         case .neutral: return .secondary
         }

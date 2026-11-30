@@ -118,6 +118,7 @@ actor ClashProtection {
         let port: Int
         let mode: Mode?
         let upstreamPort: Int?
+        let primaryGuardPort: Int?
         let appliedExtraEnv: [String: String]?
         let hadDirectory: Bool
         let hadFile: Bool
@@ -193,10 +194,15 @@ actor ClashProtection {
         )
     }
 
+    func savedPrimaryGuardPort() throws -> Int? {
+        try Self.readBackup(at: backupFile)?.primaryGuardPort
+    }
+
     func start(
         port: Int,
         mode: Mode = .directClash,
         upstreamPort: Int? = nil,
+        primaryGuardPort: Int? = nil,
         extraEnv: [String: String] = [:]
     ) throws {
         guard (1...65535).contains(port) else { throw ProtectionError.invalidPort }
@@ -233,6 +239,7 @@ actor ClashProtection {
             port: port,
             mode: mode,
             upstreamPort: upstreamPort,
+            primaryGuardPort: primaryGuardPort,
             appliedExtraEnv: filteredExtra.isEmpty ? nil : filteredExtra,
             hadDirectory: manager.fileExists(atPath: directory.path),
             hadFile: file != nil,

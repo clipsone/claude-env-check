@@ -29,7 +29,7 @@ type Reading struct {
 	Category string `json:"category"` // egress | network | claude | local
 	Value    string `json:"value"`
 	Detail   string `json:"detail,omitempty"`
-	Severity string `json:"severity"` // ok | caution | danger | neutral | pending
+	Severity string `json:"severity"` // ok | caution | danger | neutral | pending | unconfirmed
 }
 
 type RecommendedAction struct {
@@ -40,14 +40,15 @@ type RecommendedAction struct {
 }
 
 type Verdict struct {
-	Level        string              `json:"level"` // healthy | caution | risk | offlineOnly
-	Headline     string              `json:"headline"`
-	Summary      string              `json:"summary"`
-	OKCount      int                 `json:"okCount"`
-	CautionCount int                 `json:"cautionCount"`
-	DangerCount  int                 `json:"dangerCount"`
-	PendingCount int                 `json:"pendingCount"`
-	Actions      []RecommendedAction `json:"actions"`
+	Level            string              `json:"level"` // healthy | caution | risk | offlineOnly
+	Headline         string              `json:"headline"`
+	Summary          string              `json:"summary"`
+	OKCount          int                 `json:"okCount"`
+	CautionCount     int                 `json:"cautionCount"`
+	DangerCount      int                 `json:"dangerCount"`
+	PendingCount     int                 `json:"pendingCount"`
+	UnconfirmedCount int                 `json:"unconfirmedCount"`
+	Actions          []RecommendedAction `json:"actions"`
 }
 
 type Snapshot struct {
@@ -468,14 +469,14 @@ func ProbeClaudeAPI(proxyPort int, proto proxy.UpstreamProtocol) (int, int64, er
 
 // ClaudeSettingsManager handles safe atomic backup & restore of ~/.claude/settings.json on Windows/Unix.
 type SettingsBackup struct {
-	Version          int               `json:"version"`
-	Mode             string            `json:"mode"`
-	GuardPort        int               `json:"guardPort"`
-	UpstreamPort     int               `json:"upstreamPort"`
-	HadSettingsFile  bool              `json:"hadSettingsFile"`
-	OriginalEnv      map[string]any    `json:"originalEnv"`
-	AppliedEnv       map[string]string `json:"appliedEnv"`
-	SavedAt          time.Time         `json:"savedAt"`
+	Version         int               `json:"version"`
+	Mode            string            `json:"mode"`
+	GuardPort       int               `json:"guardPort"`
+	UpstreamPort    int               `json:"upstreamPort"`
+	HadSettingsFile bool              `json:"hadSettingsFile"`
+	OriginalEnv     map[string]any    `json:"originalEnv"`
+	AppliedEnv      map[string]string `json:"appliedEnv"`
+	SavedAt         time.Time         `json:"savedAt"`
 }
 
 func ClaudeSettingsPath(home string) string {
@@ -568,35 +569,48 @@ func RestoreGuardSettings(home, stateDir string) error {
 	}
 	settingsPath := ClaudeSettingsPath(home)
 	raw, err := os.ReadFile(settingsPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err == nil {
 		root := map[string]any{}
-		if json.Unmarshal(raw, &root) == nil {
-			if envMap, ok := root["env"].(map[string]any); ok {
-				for k, appliedVal := range b.AppliedEnv {
-					if cur, ok := envMap[k].(string); ok && cur == appliedVal {
-						if orig, existed := b.OriginalEnv[k]; existed {
-							envMap[k] = orig
-						} else {
-							delete(envMap, k)
-						}
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return fmt.Errorf("无法恢复 settings.json，已保留备份: %w", err)
+		}
+		if envMap, ok := root["env"].(map[string]any); ok {
+			for k, appliedVal := range b.AppliedEnv {
+				if cur, ok := envMap[k].(string); ok && cur == appliedVal {
+					if orig, existed := b.OriginalEnv[k]; existed {
+						envMap[k] = orig
+					} else {
+						delete(envMap, k)
 					}
 				}
-				if len(envMap) == 0 {
-					delete(root, "env")
-				} else {
-					root["env"] = envMap
-				}
 			}
-			if !b.HadSettingsFile && len(root) == 0 {
-				_ = os.Remove(settingsPath)
-			} else {
-				out, _ := json.MarshalIndent(root, "", "  ")
-				_ = os.WriteFile(settingsPath+".tmp", append(out, '\n'), 0o600)
-				_ = os.Rename(settingsPath+".tmp", settingsPath)
+			if len(envMap) == 0 {
+				delete(root, "env")
+			}
+		}
+		if !b.HadSettingsFile && len(root) == 0 {
+			if err := os.Remove(settingsPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else {
+			out, err := json.MarshalIndent(root, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(settingsPath+".tmp", append(out, '\n'), 0o600); err != nil {
+				return err
+			}
+			if err := os.Rename(settingsPath+".tmp", settingsPath); err != nil {
+				return err
 			}
 		}
 	}
-	_ = os.Remove(backupPath)
+	if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return nil
 }
 
@@ -619,6 +633,32 @@ func ReadConfiguredProcessEnv(home string) (proxyVal, processTZ string) {
 	return proxyVal, processTZ
 }
 
+func probeTimedOut(err error) bool {
+	var networkErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout())
+}
+
+func buildAPIReading(online bool, code int, ms int64, err error) Reading {
+	reading := Reading{ID: "api", Title: "Claude API", Category: "egress"}
+	switch {
+	case !online:
+		reading.Value, reading.Severity = "待联网检测", "pending"
+	case probeTimedOut(err):
+		reading.Value, reading.Severity, reading.Detail = "无法确认", "unconfirmed", "请求超时"
+	case err != nil:
+		reading.Value, reading.Severity, reading.Detail = "连接失败", "danger", err.Error()
+	default:
+		reading.Value = fmt.Sprintf("HTTP %d · %d ms", code, ms)
+		reading.Severity, reading.Detail = "ok", "端点可达（401 为无密钥鉴权预期响应）"
+		if code == 403 {
+			reading.Severity, reading.Detail = "danger", "出口 IP 或地区被拒绝"
+		} else if code >= 500 || code == 429 {
+			reading.Severity, reading.Detail = "caution", "上游限流或临时异常"
+		}
+	}
+	return reading
+}
+
 func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.UpstreamProtocol, routeLabel string, history *ExitHistoryStore, home string) Snapshot {
 	now := time.Now()
 	if routeLabel == "" {
@@ -636,6 +676,7 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 	var rep *reputation.Report
 	var dnsResIP, ecsSub string
 	var fakeIP string
+	var dnsErr, fakeIPErr error
 
 	if online {
 		var wg sync.WaitGroup
@@ -644,7 +685,10 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 		go func() { defer wg.Done(); apiCode, apiMs, apiErr = ProbeClaudeAPI(proxyPort, proto) }()
 		go func() {
 			defer wg.Done()
-			txts, err := net.DefaultResolver.LookupTXT(ctx, "whoami.ds.akahelp.net")
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			txts, err := net.DefaultResolver.LookupTXT(probeCtx, "whoami.ds.akahelp.net")
+			dnsErr = err
 			if err == nil {
 				for _, t := range txts {
 					fields := strings.Fields(strings.ReplaceAll(t, "\"", " "))
@@ -662,7 +706,11 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 		go func() {
 			defer wg.Done()
 			sub := fmt.Sprintf("envcheck-%d.claude.ai", now.UnixNano()%100000)
-			if ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", sub); err == nil && len(ips) > 0 {
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			ips, err := net.DefaultResolver.LookupIP(probeCtx, "ip4", sub)
+			fakeIPErr = err
+			if err == nil && len(ips) > 0 {
 				fakeIP = ips[0].String()
 			}
 		}()
@@ -695,7 +743,7 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 	if !online {
 		readings = append(readings, Reading{ID: "egress", Title: "公网出口与地区合规", Category: "egress", Value: "待联网检测", Severity: "pending"})
 	} else if geo.PrimaryIP == "" {
-		readings = append(readings, Reading{ID: "egress", Title: "公网出口与地区合规", Category: "egress", Value: "未能获取公网出口 IP", Detail: "3 家 GeoIP 源均失败", Severity: "danger"})
+		readings = append(readings, Reading{ID: "egress", Title: "公网出口与地区合规", Category: "egress", Value: "无法确认", Detail: "GeoIP 来源均未返回有效出口 IP", Severity: "unconfirmed"})
 	} else {
 		sup := regions.Support(geo.PrimaryCountry)
 		sev := "ok"
@@ -708,38 +756,23 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 		}
 		readings = append(readings, Reading{
 			ID: "egress", Title: "公网出口与地区合规", Category: "egress",
-			Value: fmt.Sprintf("%s · %s", geo.PrimaryIP, regions.DisplayName(geo.PrimaryCountry)),
+			Value:  fmt.Sprintf("%s · %s", geo.PrimaryIP, regions.DisplayName(geo.PrimaryCountry)),
 			Detail: strings.TrimSpace(det), Severity: sev,
 		})
 	}
 
 	// 2. Claude API
-	if !online {
-		readings = append(readings, Reading{ID: "api", Title: "Claude API", Category: "egress", Value: "待联网检测", Severity: "pending"})
-	} else if apiErr != nil {
-		readings = append(readings, Reading{ID: "api", Title: "Claude API", Category: "egress", Value: "连接失败", Detail: apiErr.Error(), Severity: "danger"})
-	} else {
-		sev := "ok"
-		det := "端点可达（401 为无密钥鉴权预期响应）"
-		if apiCode == 403 {
-			sev = "danger"
-			det = "出口 IP 或地区被拒绝"
-		} else if apiCode >= 500 || apiCode == 429 {
-			sev = "caution"
-			det = "上游限流或临时异常"
-		}
-		readings = append(readings, Reading{ID: "api", Title: "Claude API", Category: "egress", Value: fmt.Sprintf("HTTP %d · %d ms", apiCode, apiMs), Detail: det, Severity: sev})
-	}
+	readings = append(readings, buildAPIReading(online, apiCode, apiMs, apiErr))
 
 	// 3. Multi-source Geo Consensus
 	if !online {
 		readings = append(readings, Reading{ID: "consensus", Title: "多源 GeoIP 交叉核验", Category: "egress", Value: "待联网检测", Severity: "pending"})
 	} else if geo.Split {
 		readings = append(readings, Reading{ID: "consensus", Title: "多源 GeoIP 交叉核验", Category: "egress", Value: "分流冲突 · " + strings.Join(geo.SplitCountries, " ≠ "), Detail: "不同站点看到不同国家，请检查分流规则", Severity: "danger"})
-	} else if geo.AgreeCount > 0 {
+	} else if geo.AgreeCount >= 2 {
 		readings = append(readings, Reading{ID: "consensus", Title: "多源 GeoIP 交叉核验", Category: "egress", Value: fmt.Sprintf("%d 源一致 · %s", geo.AgreeCount, geo.PrimaryCountry), Detail: "多源归属地完全一致", Severity: "ok"})
 	} else {
-		readings = append(readings, Reading{ID: "consensus", Title: "多源 GeoIP 交叉核验", Category: "egress", Value: "不可用", Severity: "neutral"})
+		readings = append(readings, Reading{ID: "consensus", Title: "多源 GeoIP 交叉核验", Category: "egress", Value: "无法确认", Detail: "GeoIP 来源响应不足，无法交叉核验", Severity: "unconfirmed"})
 	}
 
 	// 4. IP Reputation (Multi-Source Blacklist Voting)
@@ -748,7 +781,7 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 	} else if rep != nil {
 		readings = append(readings, Reading{ID: "reputation", Title: "IP 纯净度与黑名单", Category: "egress", Value: rep.Headline, Detail: rep.Detail, Severity: rep.Severity})
 	} else {
-		readings = append(readings, Reading{ID: "reputation", Title: "IP 纯净度与黑名单", Category: "egress", Value: "无 IPv4 出口可检", Severity: "neutral"})
+		readings = append(readings, Reading{ID: "reputation", Title: "IP 纯净度与黑名单", Category: "egress", Value: "无法确认", Detail: "未获得可用于黑名单查询的公网 IPv4 地址", Severity: "unconfirmed"})
 	}
 
 	// 5. 48h Exit Drift
@@ -774,10 +807,16 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 			}
 			readings = append(readings, Reading{ID: "dns", Title: "真实 DNS 递归出口", Category: "network", Value: dnsResIP, Detail: det, Severity: "ok"})
 		} else {
-			readings = append(readings, Reading{ID: "dns", Title: "真实 DNS 递归出口", Category: "network", Value: "未返回 TXT 记录", Severity: "caution"})
+			detail := "系统解析器未返回可用的递归 DNS 出口数据"
+			if probeTimedOut(dnsErr) {
+				detail = "DNS 递归出口查询超时"
+			}
+			readings = append(readings, Reading{ID: "dns", Title: "真实 DNS 递归出口", Category: "network", Value: "无法确认", Detail: detail, Severity: "unconfirmed"})
 		}
 		if IsFakeIP(fakeIP) {
 			readings = append(readings, Reading{ID: "tun", Title: "TUN / Fake-IP 接管", Category: "network", Value: "已接管 · Fake-IP " + fakeIP, Detail: "命中 198.18.0.0/15，系统级 TUN 生效中", Severity: "ok"})
+		} else if probeTimedOut(fakeIPErr) {
+			readings = append(readings, Reading{ID: "tun", Title: "TUN / Fake-IP 接管", Category: "network", Value: "无法确认", Detail: "Fake-IP 查询超时", Severity: "unconfirmed"})
 		} else {
 			readings = append(readings, Reading{ID: "tun", Title: "TUN / Fake-IP 接管", Category: "network", Value: "未检测到 Fake-IP", Detail: "常规系统代理或仅代理 Claude Code 模式下属正常", Severity: "neutral"})
 		}
@@ -849,6 +888,8 @@ func buildVerdict(online bool, routeLabel string, readings []Reading) Verdict {
 			v.Actions = append(v.Actions, RecommendedAction{ID: r.ID, Severity: "danger", Title: r.Title + " 异常", Guidance: r.Detail})
 		case "pending":
 			v.PendingCount++
+		case "unconfirmed":
+			v.UnconfirmedCount++
 		}
 	}
 	for _, r := range readings {
@@ -863,13 +904,20 @@ func buildVerdict(online bool, routeLabel string, readings []Reading) Verdict {
 	case v.DangerCount > 0:
 		v.Level = "risk"
 		v.Headline = fmt.Sprintf("发现 %d 项高风险问题，暂不建议直接登录 Claude", v.DangerCount)
+	case v.UnconfirmedCount > 0:
+		v.Level = "caution"
+		v.Headline = "部分联网检测无法确认"
 	case v.CautionCount > 0:
 		v.Level = "caution"
 		v.Headline = fmt.Sprintf("出口核心合规，但有 %d 项建议关注", v.CautionCount)
 	default:
 		v.Level = "healthy"
-		v.Headline = "环境检测通过，可安心使用 Claude"
+		v.Headline = "环境检测通过"
 	}
-	v.Summary = fmt.Sprintf("通过 %d 项 · 高危 %d 项 · 注意 %d 项（路径：%s）", v.OKCount, v.DangerCount, v.CautionCount, routeLabel)
+	coverage := ""
+	if v.UnconfirmedCount > 0 {
+		coverage = fmt.Sprintf(" · 无法确认 %d 项", v.UnconfirmedCount)
+	}
+	v.Summary = fmt.Sprintf("通过 %d 项 · 高危 %d 项 · 注意 %d 项%s（路径：%s）", v.OKCount, v.DangerCount, v.CautionCount, coverage, routeLabel)
 	return v
 }

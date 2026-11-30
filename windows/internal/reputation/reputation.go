@@ -2,6 +2,7 @@ package reputation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -26,7 +27,7 @@ type Report struct {
 	IsTorExit        bool   `json:"isTorExit"`
 	IsSpamhausSevere bool   `json:"isSpamhausSevere"`
 	HostingSignals   int    `json:"hostingSignals"`
-	Severity         string `json:"severity"` // ok | caution | danger | neutral
+	Severity         string `json:"severity"` // ok | caution | danger | unconfirmed
 	Headline         string `json:"headline"`
 	Detail           string `json:"detail"`
 }
@@ -152,6 +153,7 @@ func ClassifyUCEProtect(ips []string) Vote {
 
 func Synthesize(ip string, votes []Vote) Report {
 	var checked []Vote
+	var unavailable []string
 	var flagged []Vote
 	var hosting []Vote
 	isTor := false
@@ -166,6 +168,7 @@ func Synthesize(ip string, votes []Vote) Report {
 			continue
 		}
 		if v.Outcome == "unavailable" {
+			unavailable = append(unavailable, v.Source+"："+v.Detail)
 			continue
 		}
 		checked = append(checked, v)
@@ -218,12 +221,14 @@ func Synthesize(ip string, votes []Vote) Report {
 		rep.Detail = "命中来源：" + strings.Join(flaggedNames, "、") + "。建议更换更干净的独享/低滥用节点。"
 	case len(flagged) == 1:
 		rep.Severity = "caution"
-		rep.Headline = fmt.Sprintf("单源轻微命中（1/%d）· 多数库干净", checkedCount)
-		rep.Detail = fmt.Sprintf("仅 %s 命中，其余 %d 个权威库全绿（单源易误报，可继续观察或按需换节点）。", strings.Join(flaggedNames, "、"), max(0, checkedCount-1))
-	case checkedCount == 0:
-		rep.Severity = "neutral"
-		rep.Headline = "黑名单探测受限"
-		rep.Detail = "当前递归 DNS 拒绝了全部 DNSBL 查询，未产生负面判定。"
+		rep.Headline = fmt.Sprintf("单源轻微命中（1/%d）", checkedCount)
+		rep.Detail = "命中来源：" + strings.Join(flaggedNames, "、") + "。"
+	case checkedCount == 0 || len(unavailable) > 0:
+		rep.Severity = "unconfirmed"
+		rep.Headline = "无法确认 · 黑名单探测未完成"
+		if checkedCount > 0 {
+			rep.Detail = "已完成的来源未发现命中。"
+		}
 	case len(hosting) > 0:
 		rep.Severity = "ok"
 		rep.Headline = fmt.Sprintf("权威黑名单全绿（0/%d 命中）· 云/机房段", checkedCount)
@@ -233,15 +238,20 @@ func Synthesize(ip string, votes []Vote) Report {
 		rep.Headline = fmt.Sprintf("纯净 · 权威黑名单全绿（0/%d 命中）", checkedCount)
 		rep.Detail = fmt.Sprintf("已检 %d 个权威黑名单与 Tor 库均未命中（%s）%s。", checkedCount, strings.Join(checkedNames, " / "), pblNote)
 	}
+	coverage := fmt.Sprintf("已完成 %d/%d 个来源。", checkedCount, checkedCount+len(unavailable))
+	if len(unavailable) > 0 {
+		coverage += strings.Join(unavailable, "；") + "。"
+	}
+	rep.Detail = coverage + rep.Detail
 	return rep
 }
 
-func lookupIPv4(ctx context.Context, domain string) []string {
+func lookupIPv4(ctx context.Context, domain string) ([]string, error) {
 	c, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupIP(c, "ip4", domain)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]string, 0, len(addrs))
 	for _, a := range addrs {
@@ -249,7 +259,25 @@ func lookupIPv4(ctx context.Context, domain string) []string {
 			out = append(out, v4.String())
 		}
 	}
-	return out
+	return out, nil
+}
+
+func voteForLookup(classify func([]string) Vote, ips []string, err error) Vote {
+	if err == nil {
+		return classify(ips)
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return classify(nil)
+	}
+	vote := classify(nil)
+	vote.Outcome = "unavailable"
+	vote.Detail = "DNS 查询失败"
+	var networkErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
+		vote.Detail = "查询超时"
+	}
+	return vote
 }
 
 func Probe(ctx context.Context, ip string, isHosting bool, asnMeta string) *Report {
@@ -274,7 +302,8 @@ func Probe(ctx context.Context, ip string, isHosting bool, asnMeta string) *Repo
 		wg.Add(1)
 		go func(idx int, dom string, fn func([]string) Vote) {
 			defer wg.Done()
-			votes[idx] = fn(lookupIPv4(ctx, dom))
+			ips, err := lookupIPv4(ctx, dom)
+			votes[idx] = voteForLookup(fn, ips, err)
 		}(q.idx, q.dom, q.fn)
 	}
 	wg.Wait()

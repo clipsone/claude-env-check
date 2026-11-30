@@ -7,13 +7,13 @@
 
 ## 核心能力（v1.2.0 全平台闭环）
 
-1. **20 项零误报科学体检与多源黑名单投票**：
-   - Anthropic 官方 **185 国**支持清单校验（新加坡/台湾/英/德/法/加/日/美等全部零误报）；
+1. **联网与本机体检及多源黑名单核验**：
+   - Anthropic 官方 **185 国**支持清单校验（新加坡/台湾/英/德/法/加/日/美等）；
    - 三源 GeoIP 交叉核验（`ipwho.is` + `ipinfo.io`/`api.ip.sb` + `Cloudflare Trace`）+ 统一 ASN 住宅/云机房推断；
-   - **内置多源 IP 黑名单与纯净度投票**：并行实测 `Spamhaus ZEN / DROP`、`Tor 出口库`、`DroneBL`、`UCEPROTECT L1` 与 ASN 特征，精准过滤公共 DNS 限流码（`127.255.255.*`）与住宅动态段（PBL `127.0.0.10/.11`），坚持**多源共识、拒绝单源误报**；
+   - **内置多源 IP 黑名单与纯净度投票**：并行实测 `Spamhaus ZEN / DROP`、`Tor 出口库`、`DroneBL`、`UCEPROTECT L1` 与 ASN 特征，精准过滤公共 DNS 限流码（`127.255.255.*`）与住宅动态段（PBL `127.0.0.10/.11`），显示已完成的来源数量，查询超时或被拒绝时标为「无法确认」；
    - IPv4/IPv6 双栈防泄漏 + 真实 DNS 递归出口与 ECS 网段泄漏实测 + Fake-IP TUN 探测 + 进程级 `TZ` 对齐识别 + 48h 漂移分级预警与一键重置。
 2. **本地无 Root/无管理员熔断转发网关（支持 HTTP CONNECT & 纯 SOCKS5 上游）**：
-   - 仅监听 `127.0.0.1:17899`，透明转发（零 MITM、拒绝回环 SSRF `403`），**自动识别 HTTP CONNECT 与 RFC 1928 纯 SOCKS5 上游**（可把纯 SOCKS5 代理自动桥接给只认 HTTP 代理的 Claude Code）；
+   - 所有守护入口仅监听 `127.0.0.1`，通用入口优先使用 `17899`，透明转发（零 MITM、拒绝回环 SSRF `403`），**自动识别 HTTP CONNECT 与 RFC 1928 纯 SOCKS5 上游**（可把纯 SOCKS5 代理自动桥接给只认 HTTP 代理的 Claude Code）；
    - 30 秒后台巡检 + **2 秒本地 Clash 节点切换秒级预熔断** + macOS 网卡变化与休眠唤醒 Fail-Closed，出口漂移或代理掉线时**毫秒级切断所有活跃隧道并返回 HTTP 503**，绝不影响其他应用或公司 VPN。
 3. **多代理客户端自动发现 & 一键防泄漏脚本**：
    - 独立双协议探测 HTTP + SOCKS5，兼容 Clash Verge Rev / 旧版 Clash Verge / Mihomo Party / FlClash / Surge / Stash / v2rayN / Hiddify / Sing-box；
@@ -27,6 +27,7 @@
 6. **Claude 全家桶安全工作台**：
    - **隔离浏览器启动器**：以独立 `--user-data-dir` 启动本机 Chrome / Edge / Brave / Vivaldi，自动启用 `--disable-quic`、防 WebRTC 直连 UDP、`Accept-Language` 自动写入 `Default/Preferences` 与进程级 `TZ`（零 Chrome 不受支持标记横幅、绝不复制日常书签）；
    - **Claude Desktop 对齐启动与安全清理**：同时锁定 Chromium 渲染层（`--proxy-server` + `--disable-quic`）与 Electron Node 主进程代理，macOS 版支持按项勾选并仅移入系统废纸篓（绝不触碰 `~/.claude`）；
+   - **客户端守卫状态**：首页分别显示 Claude Code、Claude Desktop 和工作台浏览器的「未配置 / 待验证 / 已验证」。通过工作台启动 Desktop 或浏览器，并在启用守卫后重新打开 Claude Code。守卫在对应的本地入口成功转发 Claude 流量后更新状态，熔断后等待重新验证。
    - **48h 连接审计（CSV/JSON 导出）+ 48h 出口漂移历史 + 被动式 GitHub Releases 更新检查**。
 
 ## 下载安装

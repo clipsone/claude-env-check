@@ -8,9 +8,10 @@
   :root {
     --bg: #f5f7f8; --card: #ffffff; --fg: #111827; --muted: #6b7280;
     --border: #e5e7eb; --teal: #0d9488; --orange: #d97706; --red: #dc2626;
+    --client-route-ok: #0f766e; --client-route-pending: #92400e;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #0f1419; --card: #182026; --fg: #f3f4f6; --muted: #9ca3af; --border: #2b3540; }
+    :root { --bg: #0f1419; --card: #182026; --fg: #f3f4f6; --muted: #9ca3af; --border: #2b3540; --client-route-ok: #5eead4; --client-route-pending: #fdba74; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--fg); }
@@ -37,9 +38,14 @@
   .banner.risk { background: rgba(220,38,38,.09); border-color: rgba(220,38,38,.35); }
   .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(310px,1fr)); gap: 14px; }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--border); }
+  .client-route-status { flex: none; font-weight: 600; }
+  .client-route-status.ok { color: var(--client-route-ok); }
+  .client-route-status.caution { color: var(--client-route-pending); }
+  .client-route-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 8px; }
+  .client-route-heading h2 { font-size: 15px; margin: 0; }
   .row:first-child { border-top: none; padding-top: 0; }
   .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
-  .ok { color: var(--teal); } .caution { color: var(--orange); } .danger { color: var(--red); } .muted { color: var(--muted); }
+  .ok { color: var(--teal); } .caution, .unconfirmed { color: var(--orange); } .danger { color: var(--red); } .muted { color: var(--muted); }
   input[type=text], input[type=number], select { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 9px; font-size: 13px; }
   label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
@@ -77,6 +83,7 @@
   <div id="tab-readings">
     <div id="verdictBox" class="banner">加载中…</div>
     <div id="guardCard" class="card"></div>
+    <section id="clientRoutesCard" class="card" aria-labelledby="clientRoutesTitle"></section>
     <div id="readingsGrid" class="grid"></div>
   </div>
 
@@ -205,6 +212,7 @@ function render() {
         <div class="btn-row">
           <span class="pill ok">通过 ${v.okCount}</span>
           ${v.cautionCount ? `<span class="pill caution">注意 ${v.cautionCount}</span>` : ""}
+          ${v.unconfirmedCount ? `<span class="pill caution">无法确认 ${v.unconfirmedCount}</span>` : ""}
           ${v.dangerCount ? `<span class="pill danger">高危 ${v.dangerCount}</span>` : ""}
         </div>
       </div>
@@ -239,6 +247,36 @@ function render() {
     ${running ? `<div class="note mono muted">127.0.0.1:${g.guardPort} → ${g.upstreamProtocol === "socks5" ? "SOCKS5 " : ""}:${g.upstreamPort} · 出口 ${esc(g.lastVerifiedIP)} (${esc(g.lastVerifiedCountry)})</div>` : ""}
     ${g.note ? `<div class="note ok">${esc(g.note)}</div>` : ""}
     ${g.error ? `<div class="note danger">${esc(g.error)}</div>` : ""}`;
+
+  const routeStates = state.clientRoutes || {};
+  const managedClients = [
+    ["code", "Claude Code", "启动守卫后重新打开 Claude Code"],
+    ["desktop", "Claude Desktop", "在工作台选择「对齐环境启动」"],
+    ["browser", "工作台浏览器", "在工作台启动隔离浏览器"],
+  ];
+  const routeRows = managedClients.map(([id, name, setup]) => {
+    let label = "未配置";
+    let detail = running ? setup : "先启动熔断守卫";
+    let tone = "muted";
+    if (routeStates[id] === "verified") {
+      label = "已验证";
+      detail = "已观察到 Claude 流量经该客户端入口转发";
+      tone = "ok";
+    } else if (routeStates[id] === "pending") {
+      label = "待验证";
+      detail = tripped ? "守卫已熔断，恢复后等待新连接" : "已配置守卫路径，等待 Claude 流量";
+      tone = "caution";
+    }
+    return `<div class="row">
+      <div><strong>${esc(name)}</strong><div class="sub">${esc(detail)}</div></div>
+      <span class="client-route-status ${tone}">${label}</span>
+    </div>`;
+  }).join("");
+  document.getElementById("clientRoutesCard").innerHTML = `
+    <div class="client-route-heading">
+      <h2 id="clientRoutesTitle">客户端守卫状态</h2>
+      <button onclick="switchTab('workbench')">打开工作台</button>
+    </div>${routeRows}`;
 
   // Readings
   const groups = { egress: [], network: [], claude: [], local: [] };

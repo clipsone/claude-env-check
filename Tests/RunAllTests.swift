@@ -1,3 +1,4 @@
+import dnssd
 import Foundation
 import Network
 
@@ -13,9 +14,35 @@ final class TestOnce: @unchecked Sendable {
     }
 }
 
+final class TripOnNextAdmission: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var proxy: CircuitBreakerProxy?
+
+    func arm(_ proxy: CircuitBreakerProxy) {
+        lock.withLock { self.proxy = proxy }
+    }
+
+    func tunnelCountChanged(_ count: Int) {
+        guard count == 1 else { return }
+        let armedProxy = lock.withLock {
+            let proxy = self.proxy
+            self.proxy = nil
+            return proxy
+        }
+        armedProxy?.setGateState(.tripped(reason: "Network changed"))
+        armedProxy?.setGateState(.open(exitIP: "192.0.2.1", countryCode: "US"))
+    }
+}
+
 final class MockUpstreamConnectServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "tests.mock-upstream")
+    private let countLock = NSLock()
     private var listener: NWListener?
+    private var acceptedConnections = 0
+
+    var connectionCount: Int {
+        countLock.withLock { acceptedConnections }
+    }
 
     func start() async throws -> Int {
         let params = NWParameters.tcp
@@ -36,6 +63,7 @@ final class MockUpstreamConnectServer: @unchecked Sendable {
                 }
             }
             l.newConnectionHandler = { conn in
+                self.countLock.withLock { self.acceptedConnections += 1 }
                 conn.start(queue: self.queue)
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
                     guard let data, let text = String(data: data, encoding: .utf8), text.hasPrefix("CONNECT ") else {
@@ -175,7 +203,12 @@ func sendRawTCP(port: Int, payload: String, followUp: String? = nil) async throw
 
     func recvText() async throws -> String {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+            let once = TestOnce()
+            q.asyncAfter(deadline: .now() + 3) {
+                if once.claim() { cont.resume(throwing: URLError(.timedOut)) }
+            }
             conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, err in
+                guard once.claim() else { return }
                 if let err { cont.resume(throwing: err) }
                 else { cont.resume(returning: String(decoding: data ?? Data(), as: UTF8.self)) }
             }
@@ -217,6 +250,9 @@ struct RunAllTests {
         testPhase4WorkbenchAndUpdateChecker(tmpRoot: tmpRoot)
         testPhase4LazyVergeScriptInstaller(tmpRoot: tmpRoot)
         await testV120Features(tmpRoot: tmpRoot)
+        testUnconfirmedProbes()
+        await testTripDuringAdmission()
+        await testManagedClientRoutes(tmpRoot: tmpRoot)
 
         print("PASS: All \(passedCount) assertions succeeded across Phases 1–4 + v1.2.0!")
 
@@ -607,6 +643,129 @@ struct RunAllTests {
 
     // MARK: - v1.2.0 Tests (IP Reputation, SOCKS5 Upstream, Health Endpoint, Multi-Client Scripts, claude-safe, LoginItem)
 
+    static func testUnconfirmedProbes() {
+        let timeout = IPReputationProber.LookupResult.dnsResponse(
+            DNSServiceErrorType(kDNSServiceErr_Timeout), addresses: []
+        ).vote(using: IPReputationProber.classifySpamhausZen)
+        let noRecord = IPReputationProber.LookupResult.dnsResponse(
+            DNSServiceErrorType(kDNSServiceErr_NoSuchRecord), addresses: []
+        ).vote(using: IPReputationProber.classifyDroneBL)
+        check(timeout.outcome == .unavailable && timeout.detail == "查询超时", "DNSBL timeout remains unavailable")
+        check(noRecord.outcome == .clean, "Confirmed negative DNSBL response remains a miss")
+
+        let report = IPReputationProber.synthesize(ip: "192.0.2.1", votes: [timeout, noRecord])
+        let reputation = Diagnostics.buildIPReputationReading(report: report, online: true)
+        check(reputation.severity == .unconfirmed && report.detail.contains("1/2") && report.detail.contains("查询超时"),
+              "Partial DNSBL coverage reports which source timed out")
+        let noAnswers = IPReputationProber.synthesize(ip: "192.0.2.1", votes: [timeout])
+        check(noAnswers.severity == .unconfirmed && noAnswers.blacklistChecked == 0,
+              "DNSBL lookup with no completed sources remains unconfirmed")
+        let hit = IPReputationProber.classifyTorExit(returnIPs: ["127.0.0.2"])
+        check(IPReputationProber.synthesize(ip: "192.0.2.1", votes: [timeout, hit]).severity == .danger,
+              "A confirmed hit retains its severity despite missing sources")
+
+        let api = Diagnostics.networkError(URLError(.timedOut))
+        let dualStack = DualStackReport(ipv4: "192.0.2.1", ipv6: nil, ipv6Geo: nil, ipv6Failure: "公网地址探测请求超时")
+        let ipv6 = Diagnostics.buildIPv6Reading(dualStack: dualStack, geo: nil)
+        check(api.value == "无法确认" && api.detail == "请求超时", "HTTP timeout is inconclusive")
+        check(ipv6.value == "无法确认" && ipv6.detail?.contains("超时") == true, "IPv6 timeout is inconclusive")
+        let snapshot = Snapshot(capturedAt: Date(), online: true, readings: [.api: api, .ipv6Leak: ipv6, .ipReputation: reputation])
+        check(snapshot.verdict.level == .caution && snapshot.verdict.unconfirmedCount == 3 &&
+              snapshot.verdict.okCount == 0 && snapshot.verdict.dangerCount == 0,
+              "Unconfirmed readings must not render an all-clear verdict")
+        check(snapshot.markdownReport().contains("无法确认 3 项"), "Markdown reflects incomplete coverage")
+    }
+
+    static func testTripDuringAdmission() async {
+        let upstream = MockUpstreamConnectServer()
+        do {
+            let upstreamPort = try await upstream.start()
+            defer { upstream.stop() }
+
+            let trip = TripOnNextAdmission()
+            let proxy = CircuitBreakerProxy(onAudit: { _ in }, onTunnelCountChange: trip.tunnelCountChanged)
+            let port = try await proxy.start(preferredPort: 17917, upstreamPort: upstreamPort,
+                                             initialState: .open(exitIP: nil, countryCode: "US"))
+            defer { proxy.stop() }
+
+            let requests = [
+                "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n",
+                "GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
+            ]
+            for request in requests {
+                trip.arm(proxy)
+                do {
+                    let response = try await sendRawTCP(port: port, payload: request)
+                    check(response.first.isEmpty, "Trip during admission closes the old connection before starting upstream")
+                } catch NWError.posix(.ECONNRESET) {
+                    check(true, "Trip during admission resets the old connection")
+                }
+            }
+            let recovered = try await sendRawTCP(port: port, payload: requests[0], followUp: "recovered")
+            check(recovered.first.hasPrefix("HTTP/1.1 200") && recovered.second == "echo:recovered",
+                  "New connection works after the guard reopens")
+            check(upstream.connectionCount == 1, "Only the new connection reached the upstream after the trip")
+        } catch {
+            check(false, "Admission regression test failed: \(error)")
+        }
+    }
+
+    static func testManagedClientRoutes(tmpRoot: URL) async {
+        let upstream = MockUpstreamConnectServer()
+        do {
+            let upstreamPort = try await upstream.start()
+            defer { upstream.stop() }
+            let proxy = CircuitBreakerProxy(onAudit: { _ in })
+            let gate = BreakerGateState.open(exitIP: nil, countryCode: "US")
+            let primary = try await proxy.start(preferredPort: 17917, upstreamPort: upstreamPort,
+                                                initialState: gate, clientEndpoints: true)
+            defer { proxy.stop() }
+            guard let code = proxy.clientPort(.code), let desktop = proxy.clientPort(.desktop),
+                  let browser = proxy.clientPort(.browser) else {
+                check(false, "Each managed client needs its own listening port")
+                return
+            }
+            check(Set([primary, code, desktop, browser]).count == 4, "Client ingress is separate from the diagnostic port")
+            let health = "GET /__claude_guard_health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            let request = "CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"
+            let unrelated = "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n"
+            _ = try await sendRawTCP(port: code, payload: health)
+            _ = try await sendRawTCP(port: primary, payload: request, followUp: "diagnosis")
+            _ = try await sendRawTCP(port: code, payload: unrelated, followUp: "unrelated")
+            check(proxy.observedClients.isEmpty, "Health requests, diagnostic probes and unrelated traffic cannot verify a client")
+
+            for (client, port) in [(GuardClient.code, code), (.desktop, desktop), (.browser, browser)] {
+                _ = try await sendRawTCP(port: port, payload: request, followUp: "managed")
+                for _ in 0..<40 where !proxy.observedClients.contains(client) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                check(proxy.observedClients.contains(client), "\(client) verified only after forwarding a Claude response")
+                if client == .code {
+                    check(proxy.observedClients == [.code], "One dedicated endpoint cannot verify other clients")
+                }
+            }
+            proxy.setGateState(.tripped(reason: "Test trip"))
+            check(proxy.observedClients.isEmpty, "A trip invalidates previous client verification")
+            for port in [code, desktop, browser] {
+                let blocked = try await sendRawTCP(port: port, payload: request)
+                check(blocked.first.hasPrefix("HTTP/1.1 503"), "All client listeners share the breaker")
+            }
+            proxy.setGateState(gate)
+            check(proxy.observedClients.isEmpty, "Reopening the guard does not reuse old verification")
+
+            let settings = tmpRoot.appendingPathComponent("route-test-claude/settings.json")
+            let state = tmpRoot.appendingPathComponent("route-test-state")
+            let protection = ClashProtection(settings: settings, stateDirectory: state)
+            try await protection.start(port: code, mode: .guardProxy, upstreamPort: upstreamPort, primaryGuardPort: primary)
+            check(try await protection.savedPrimaryGuardPort() == primary, "Recovery saves the generic listener separately")
+            check(try await protection.status() == .active(port: code, mode: .guardProxy, upstreamPort: upstreamPort, appliedEnv: [:]),
+                  "Claude Code settings point to the dedicated listener")
+            _ = try await protection.stop()
+        } catch {
+            check(false, "Managed client route test failed: \(error)")
+        }
+    }
+
     static func testV120Features(tmpRoot: URL) async {
         // 1. Multi-source IP reputation voting (zero false positive on Spamhaus query-refused & PBL!)
         check(IPReputationProber.reverseIPv4("48.45.153.58") == "58.153.45.48", "Reverse IPv4 octets")
@@ -620,6 +779,13 @@ struct RunAllTests {
 
         let sbl = IPReputationProber.classifySpamhausZen(returnIPs: ["127.0.0.2"])
         check(sbl.outcome == .flagged, "Spamhaus SBL 127.0.0.2 must be flagged")
+
+        let partialReport = IPReputationProber.synthesize(ip: "192.0.2.1", votes: [
+            refused,
+            IPReputationProber.classifyDroneBL(returnIPs: []),
+        ])
+        check(partialReport.headline.contains("无法确认") && partialReport.blacklistChecked == 1,
+              "Incomplete reputation coverage must not be reported as clean")
 
         let singleHitReport = IPReputationProber.synthesize(ip: "1.2.3.4", votes: [
             IPReputationProber.classifySpamhausZen(returnIPs: []),

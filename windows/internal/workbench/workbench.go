@@ -141,14 +141,17 @@ func ApplyProfileLanguagePreferences(profileDir, bcp47 string) error {
 	return os.WriteFile(prefsPath, out, 0o600)
 }
 
-func LaunchBrowser(spec LaunchSpec) error {
+func LaunchBrowser(spec LaunchSpec) (*exec.Cmd, error) {
 	if err := os.MkdirAll(spec.ProfileDir, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	_ = ApplyProfileLanguagePreferences(spec.ProfileDir, spec.Language)
 	cmd := exec.Command(spec.ExecutablePath, spec.Arguments...)
 	cmd.Env = mergeEnv(spec.Environment)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
 }
 
 func DiscoverClaudeDesktopExe() string {
@@ -165,9 +168,9 @@ func DiscoverClaudeDesktopExe() string {
 	return ""
 }
 
-func LaunchClaudeDesktopAligned(exePath, stateDir string, proxyPort int, countryCode, geoTZ string, isolated bool) error {
+func LaunchClaudeDesktopAligned(exePath, stateDir string, proxyPort int, countryCode, geoTZ string, isolated bool) (*exec.Cmd, error) {
 	if exePath == "" {
-		return errors.New("未找到 Windows 版 Claude Desktop (claude.exe)")
+		return nil, errors.New("未找到 Windows 版 Claude Desktop (claude.exe)")
 	}
 	args := []string{
 		"--disable-quic",
@@ -178,7 +181,7 @@ func LaunchClaudeDesktopAligned(exePath, stateDir string, proxyPort int, country
 	if isolated {
 		dir := filepath.Join(stateDir, "isolated-claude-desktop")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
+			return nil, err
 		}
 		args = append(args, "--user-data-dir="+dir)
 	}
@@ -204,7 +207,10 @@ func LaunchClaudeDesktopAligned(exePath, stateDir string, proxyPort int, country
 	}
 	cmd := exec.Command(exePath, args...)
 	cmd.Env = mergeEnv(env)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
 }
 
 // Terminal Anti-Leak Shell Guard for Windows (claude-safe.cmd & claude-safe.ps1)

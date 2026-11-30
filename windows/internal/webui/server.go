@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -44,10 +45,12 @@ type GuardStatus struct {
 }
 
 type Engine struct {
-	mu       sync.Mutex
-	home     string
-	appData  string
-	stateDir string
+	guardLifecycle     sync.Mutex
+	workbenchProcesses map[proxy.GuardClient]*exec.Cmd
+	mu                 sync.Mutex
+	home               string
+	appData            string
+	stateDir           string
 
 	audit   *proxy.AuditLog
 	history *diagnostics.ExitHistoryStore
@@ -86,13 +89,14 @@ func NewEngine() *Engine {
 	token := hex.EncodeToString(tb[:])
 
 	e := &Engine{
-		home:     home,
-		appData:  appData,
-		stateDir: stateDir,
-		audit:    proxy.NewAuditLog(stateDir),
-		history:  diagnostics.NewExitHistoryStore(stateDir),
-		token:    token,
-		guard:    GuardStatus{InjectLocale: true, UpstreamProtocol: proxy.ProtoHTTP},
+		home:               home,
+		appData:            appData,
+		stateDir:           stateDir,
+		audit:              proxy.NewAuditLog(stateDir),
+		history:            diagnostics.NewExitHistoryStore(stateDir),
+		token:              token,
+		workbenchProcesses: make(map[proxy.GuardClient]*exec.Cmd),
+		guard:              GuardStatus{InjectLocale: true, UpstreamProtocol: proxy.ProtoHTTP},
 	}
 	e.breaker = proxy.NewCircuitBreaker(e.audit, func(reason string) {
 		e.RecheckGuard(false)
@@ -214,6 +218,11 @@ func (e *Engine) RefreshSymbiosis() {
 }
 
 func (e *Engine) StartGuard(upstreamPort int, injectLocale, strictIPLock bool) error {
+	e.guardLifecycle.Lock()
+	defer e.guardLifecycle.Unlock()
+	if e.breaker.ListeningPort() != 0 {
+		return fmt.Errorf("熔断守卫已在运行")
+	}
 	if upstreamPort <= 0 {
 		e.mu.Lock()
 		upstreamPort = e.guard.DetectedPort
@@ -261,7 +270,13 @@ func (e *Engine) StartGuard(upstreamPort int, injectLocale, strictIPLock bool) e
 	if err != nil {
 		return err
 	}
-	if err := diagnostics.ApplyGuardSettings(e.home, e.stateDir, bound, upstreamPort, extraEnv); err != nil {
+	// A previous crash may have left settings pointing at a port from the last guard session.
+	if err := diagnostics.RestoreGuardSettings(e.home, e.stateDir); err != nil {
+		e.breaker.Stop()
+		return err
+	}
+	codePort := e.breaker.ClientPort(proxy.ClientCode)
+	if err := diagnostics.ApplyGuardSettings(e.home, e.stateDir, codePort, upstreamPort, extraEnv); err != nil {
 		e.breaker.Stop()
 		return err
 	}
@@ -278,7 +293,7 @@ func (e *Engine) StartGuard(upstreamPort int, injectLocale, strictIPLock bool) e
 	e.guard.LastVerifiedIP = geo.PrimaryIP
 	e.guard.LastVerifiedCountry = geo.PrimaryCountry
 	e.guard.Error = ""
-	e.guard.Note = fmt.Sprintf("熔断守卫已启动：127.0.0.1:%d → %s:%d（%s · HTTP %d）", bound, proto, upstreamPort, regions.DisplayName(geo.PrimaryCountry), apiCode)
+	e.guard.Note = fmt.Sprintf("熔断守卫已启动：127.0.0.1:%d → %s:%d（%s · HTTP %d）。请重新打开 Claude Code 生效。", bound, proto, upstreamPort, regions.DisplayName(geo.PrimaryCountry), apiCode)
 	e.pinnedCountry = geo.PrimaryCountry
 	e.pinnedIP = geo.PrimaryIP
 	if e.clashSnap != nil {
@@ -298,11 +313,14 @@ func (e *Engine) StartGuard(upstreamPort int, injectLocale, strictIPLock bool) e
 }
 
 func (e *Engine) StopGuard() {
+	e.guardLifecycle.Lock()
+	defer e.guardLifecycle.Unlock()
 	e.mu.Lock()
 	if e.stopWatchCh != nil {
 		close(e.stopWatchCh)
 		e.stopWatchCh = nil
 	}
+	clear(e.workbenchProcesses)
 	e.guard.Running = false
 	e.guard.Tripped = false
 	e.guard.GuardPort = 0
@@ -312,7 +330,12 @@ func (e *Engine) StopGuard() {
 	e.mu.Unlock()
 
 	e.breaker.Stop()
-	_ = diagnostics.RestoreGuardSettings(e.home, e.stateDir)
+	if err := diagnostics.RestoreGuardSettings(e.home, e.stateDir); err != nil {
+		e.mu.Lock()
+		e.guard.Note = ""
+		e.guard.Error = "守卫已关闭，恢复 Claude Code 设置时遇到错误：" + err.Error()
+		e.mu.Unlock()
+	}
 	tray.UpdateTooltip("Claude 环境体检 · 未开启守卫")
 }
 
@@ -439,6 +462,27 @@ func (e *Engine) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(strings.ReplaceAll(indexHTML, "__GUARD_TOKEN__", e.token)))
 }
 
+func clientRouteState(configured, verified, tripped bool) string {
+	if !configured {
+		return "unconfigured"
+	}
+	if tripped || !verified {
+		return "pending"
+	}
+	return "verified"
+}
+
+func (e *Engine) clientRouteStatesLocked(g GuardStatus) map[proxy.GuardClient]string {
+	codePort := e.breaker.ClientPort(proxy.ClientCode)
+	configuredProxy, _ := diagnostics.ReadConfiguredProcessEnv(e.home)
+	codeConfigured := g.Running && codePort != 0 && configuredProxy == fmt.Sprintf("http://127.0.0.1:%d", codePort)
+	return map[proxy.GuardClient]string{
+		proxy.ClientCode:    clientRouteState(codeConfigured, e.breaker.ClientVerified(proxy.ClientCode), g.Tripped),
+		proxy.ClientDesktop: clientRouteState(g.Running && e.workbenchProcesses[proxy.ClientDesktop] != nil, e.breaker.ClientVerified(proxy.ClientDesktop), g.Tripped),
+		proxy.ClientBrowser: clientRouteState(g.Running && e.workbenchProcesses[proxy.ClientBrowser] != nil, e.breaker.ClientVerified(proxy.ClientBrowser), g.Tripped),
+	}
+}
+
 func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 	stats, recent := e.audit.Snapshot(100)
 	hist := e.history.Summary()
@@ -449,6 +493,7 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"snapshot":            e.snapshot,
 		"guard":               g,
+		"clientRoutes":        e.clientRouteStatesLocked(g),
 		"clients":             e.clients,
 		"clash":               e.clashSnap,
 		"scriptTargets":       e.scriptTargets,
@@ -464,7 +509,9 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleScan(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Online bool `json:"online"` }
+	var body struct {
+		Online bool `json:"online"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	e.Scan(body.Online)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -490,7 +537,9 @@ func (e *Engine) handleGuardStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleGuardRecheck(w http.ResponseWriter, r *http.Request) {
-	var body struct{ AcceptNewIP bool `json:"acceptNewIP"` }
+	var body struct {
+		AcceptNewIP bool `json:"acceptNewIP"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	e.RecheckGuard(body.AcceptNewIP)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -507,7 +556,9 @@ func (e *Engine) handleSymbiosisRefresh(w http.ResponseWriter, r *http.Request) 
 }
 
 func (e *Engine) handleScriptInstall(w http.ResponseWriter, r *http.Request) {
-	var body struct{ TargetID string `json:"targetID"` }
+	var body struct {
+		TargetID string `json:"targetID"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	for _, t := range clash.InspectScriptTargets(e.appData, e.stateDir) {
 		if t.ID == body.TargetID {
@@ -535,7 +586,9 @@ func (e *Engine) handleScriptInstall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleScriptRestore(w http.ResponseWriter, r *http.Request) {
-	var body struct{ TargetID string `json:"targetID"` }
+	var body struct {
+		TargetID string `json:"targetID"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	for _, t := range clash.InspectScriptTargets(e.appData, e.stateDir) {
 		if t.ID == body.TargetID {
@@ -552,7 +605,9 @@ func (e *Engine) handleScriptRestore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleClashClose(w http.ResponseWriter, r *http.Request) {
-	var body struct{ ID string `json:"id"` }
+	var body struct {
+		ID string `json:"id"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	e.mu.Lock()
 	ep := e.clashEP
@@ -564,12 +619,48 @@ func (e *Engine) handleClashClose(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (e *Engine) workbenchPortLocked(client proxy.GuardClient) (port int, guarded bool, err error) {
+	if !e.guard.Running {
+		return e.guard.DetectedPort, false, nil
+	}
+	if e.workbenchProcesses[client] != nil {
+		return 0, false, fmt.Errorf("该工作台客户端仍在运行，请退出后重试")
+	}
+	port = e.breaker.ClientPort(client)
+	if port == 0 {
+		return 0, false, fmt.Errorf("该客户端的守护入口尚未就绪")
+	}
+	e.breaker.ResetClientVerification(client)
+	return port, true, nil
+}
+
+func (e *Engine) trackWorkbenchProcess(client proxy.GuardClient, cmd *exec.Cmd, guarded bool) {
+	if guarded {
+		e.mu.Lock()
+		e.workbenchProcesses[client] = cmd
+		e.mu.Unlock()
+	}
+	go func() {
+		_ = cmd.Wait()
+		if guarded {
+			e.mu.Lock()
+			if e.workbenchProcesses[client] == cmd {
+				delete(e.workbenchProcesses, client)
+				e.breaker.ResetClientVerification(client)
+			}
+			e.mu.Unlock()
+		}
+	}()
+}
+
 func (e *Engine) handleWorkbenchBrowser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		BrowserID string `json:"browserID"`
 		StartURL  string `json:"startURL"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	e.guardLifecycle.Lock()
+	defer e.guardLifecycle.Unlock()
 	e.mu.Lock()
 	var chosen *workbench.BrowserInfo
 	for i := range e.browsers {
@@ -581,53 +672,65 @@ func (e *Engine) handleWorkbenchBrowser(w http.ResponseWriter, r *http.Request) 
 	if chosen == nil && len(e.browsers) > 0 {
 		chosen = &e.browsers[0]
 	}
-	port := e.guard.GuardPort
-	if port == 0 {
-		port = e.guard.DetectedPort
-	}
+	port, guarded, routeErr := e.workbenchPortLocked(proxy.ClientBrowser)
 	cc := e.guard.LastVerifiedCountry
 	if cc == "" {
 		cc = e.snapshot.ObservedExitCountry
 	}
 	tz := e.snapshot.ObservedExitTZ
 	e.mu.Unlock()
+	if routeErr != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": routeErr.Error()})
+		return
+	}
 
 	if chosen == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未检测到 Chrome / Edge / Brave / Vivaldi"})
 		return
 	}
 	spec := workbench.BuildBrowserLaunchSpec(*chosen, e.stateDir, port, cc, tz, body.StartURL)
-	if err := workbench.LaunchBrowser(spec); err != nil {
+	cmd, err := workbench.LaunchBrowser(spec)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	e.trackWorkbenchProcess(proxy.ClientBrowser, cmd, guarded)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "已启动隔离 " + chosen.Name + "（无提示横幅 · 禁 QUIC · 防 WebRTC · 独立目录）。"})
 }
 
 func (e *Engine) handleWorkbenchDesktop(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Isolated bool `json:"isolated"` }
+	var body struct {
+		Isolated bool `json:"isolated"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	e.guardLifecycle.Lock()
+	defer e.guardLifecycle.Unlock()
 	e.mu.Lock()
 	exe := e.desktopExe
-	port := e.guard.GuardPort
-	if port == 0 {
-		port = e.guard.DetectedPort
-	}
+	port, guarded, routeErr := e.workbenchPortLocked(proxy.ClientDesktop)
 	cc := e.guard.LastVerifiedCountry
 	if cc == "" {
 		cc = e.snapshot.ObservedExitCountry
 	}
 	tz := e.snapshot.ObservedExitTZ
 	e.mu.Unlock()
-	if err := workbench.LaunchClaudeDesktopAligned(exe, e.stateDir, port, cc, tz, body.Isolated); err != nil {
+	if routeErr != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": routeErr.Error()})
+		return
+	}
+	cmd, err := workbench.LaunchClaudeDesktopAligned(exe, e.stateDir, port, cc, tz, body.Isolated)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	e.trackWorkbenchProcess(proxy.ClientDesktop, cmd, guarded)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "已对齐环境启动 Windows 版 Claude Desktop（Chromium 渲染层与 Node 主进程均走本地守卫）。"})
 }
 
 func (e *Engine) handleWorkbenchShell(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Install bool `json:"install"` }
+	var body struct {
+		Install bool `json:"install"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if body.Install {
 		p, err := workbench.InstallShellGuard(e.home)
@@ -646,7 +749,9 @@ func (e *Engine) handleWorkbenchShell(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleWorkbenchAutoStart(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Enabled bool `json:"enabled"` }
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if err := workbench.SetAutoStartEnabled(body.Enabled); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

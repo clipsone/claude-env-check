@@ -93,7 +93,7 @@ struct DualStackReport: Sendable {
     let ipv4: String?
     let ipv6: String?
     let ipv6Geo: GeoSourceResult?
-    let ipv6Checked: Bool
+    let ipv6Failure: String?
 }
 
 struct DNSProbeReport: Sendable {
@@ -298,15 +298,15 @@ enum ExitProbes {
     static func probeDualStack(proxyPort: Int?) async -> DualStackReport {
         async let v4 = fetchIpify(ipifyV4URL, proxyPort: proxyPort, expectIPv6: false)
         async let v6 = fetchIpify(ipifyV6URL, proxyPort: proxyPort, expectIPv6: true)
-        let ipv4 = await v4
-        let ipv6 = await v6
+        let ipv4 = await v4.address
+        let (ipv6, failure) = await v6
         let ipv6Geo: GeoSourceResult?
         if let ipv6 {
             ipv6Geo = await lookupIP(ipv6, proxyPort: proxyPort)
         } else {
             ipv6Geo = nil
         }
-        return DualStackReport(ipv4: ipv4, ipv6: ipv6, ipv6Geo: ipv6Geo, ipv6Checked: true)
+        return DualStackReport(ipv4: ipv4, ipv6: ipv6, ipv6Geo: ipv6Geo, ipv6Failure: failure)
     }
 
     static func probeDNSLeak(proxyPort: Int?) async -> DNSProbeReport {
@@ -563,22 +563,23 @@ enum ExitProbes {
         }
     }
 
-    private static func fetchIpify(_ url: URL, proxyPort: Int?, expectIPv6: Bool) async -> String? {
+    private static func fetchIpify(
+        _ url: URL, proxyPort: Int?, expectIPv6: Bool
+    ) async -> (address: String?, failure: String?) {
         do {
             let (data, response) = try await Diagnostics.httpRequest(url, headers: ["Accept": "application/json"],
                                                                      proxyPort: proxyPort, timeout: 4.5)
-            guard response.statusCode == 200,
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let ip = json["ip"] as? String else {
-                return nil
+            guard response.statusCode == 200 else {
+                return (nil, "公网地址探测服务返回 HTTP \(response.statusCode)")
             }
-            if expectIPv6 {
-                return isIPv6(ip) ? ip : nil
-            } else {
-                return isIPv4(ip) ? ip : nil
+            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let ip = json["ip"] as? String,
+                  expectIPv6 ? isIPv6(ip) : isIPv4(ip) else {
+                return (nil, "探测未返回预期的公网地址")
             }
+            return (ip, nil)
         } catch {
-            return nil
+            return (nil, (error as? URLError)?.code == .timedOut ? "公网地址探测请求超时" : "公网地址探测无法完成")
         }
     }
 

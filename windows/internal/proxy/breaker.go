@@ -27,6 +27,14 @@ const (
 	ProtoSOCKS5 UpstreamProtocol = "socks5"
 )
 
+type GuardClient string
+
+const (
+	ClientCode    GuardClient = "code"
+	ClientDesktop GuardClient = "desktop"
+	ClientBrowser GuardClient = "browser"
+)
+
 type GateState struct {
 	Open        bool   `json:"open"`
 	ExitIP      string `json:"exitIP,omitempty"`
@@ -200,13 +208,24 @@ func IsLoopbackOrLinkLocal(host string) bool {
 }
 
 type tunnelPair struct {
+	route    GuardClient
+	cancel   context.CancelFunc
 	client   net.Conn
 	upstream net.Conn
+}
+
+func (p *tunnelPair) close() {
+	_ = p.client.Close()
+	if p.upstream != nil {
+		_ = p.upstream.Close()
+	}
 }
 
 type CircuitBreaker struct {
 	mu                sync.Mutex
 	listener          net.Listener
+	clientListeners   map[GuardClient]net.Listener
+	verifiedClients   map[GuardClient]bool
 	boundPort         int
 	upstreamPort      int
 	upstreamProto     UpstreamProtocol
@@ -222,6 +241,7 @@ func NewCircuitBreaker(audit *AuditLog, onUpstreamFailure func(string)) *Circuit
 		upstreamProto:     ProtoHTTP,
 		gate:              GateState{Open: false, TripReason: "尚未完成出口校验"},
 		active:            make(map[uint64]*tunnelPair),
+		verifiedClients:   make(map[GuardClient]bool),
 		audit:             audit,
 		onUpstreamFailure: onUpstreamFailure,
 	}
@@ -231,6 +251,40 @@ func (b *CircuitBreaker) ListeningPort() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.boundPort
+}
+
+func (b *CircuitBreaker) ClientPort(client GuardClient) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ln := b.clientListeners[client]; ln != nil {
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	return 0
+}
+
+func (b *CircuitBreaker) ClientVerified(client GuardClient) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.verifiedClients[client]
+}
+
+func (b *CircuitBreaker) ResetClientVerification(client GuardClient) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.verifiedClients, client)
+	for _, tunnel := range b.active {
+		if tunnel.route == client {
+			tunnel.route = ""
+		}
+	}
+}
+
+func (b *CircuitBreaker) confirmClientForwarding(id uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if tunnel := b.active[id]; b.gate.Open && tunnel != nil && tunnel.route != "" {
+		b.verifiedClients[tunnel.route] = true
+	}
 }
 
 func (b *CircuitBreaker) ActiveTunnels() int {
@@ -249,21 +303,14 @@ func (b *CircuitBreaker) SetGate(state GateState) {
 	b.mu.Lock()
 	b.gate = state
 	var toKill []*tunnelPair
-	if !state.Open && len(b.active) > 0 {
-		for k, p := range b.active {
-			toKill = append(toKill, p)
-			delete(b.active, k)
-		}
+	if !state.Open {
+		clear(b.verifiedClients)
+		toKill = b.detachTunnelsLocked()
 	}
 	b.mu.Unlock()
 
 	for _, p := range toKill {
-		if p.client != nil {
-			_ = p.client.Close()
-		}
-		if p.upstream != nil {
-			_ = p.upstream.Close()
-		}
+		p.close()
 	}
 }
 
@@ -299,8 +346,22 @@ func (b *CircuitBreaker) Start(preferredPort, upstreamPort int, proto UpstreamPr
 		return 0, fmt.Errorf("本地守护端口 17899–17920 绑定失败: %w", lastErr)
 	}
 
+	clientListeners := make(map[GuardClient]net.Listener, 3)
+	for _, client := range []GuardClient{ClientCode, ClientDesktop, ClientBrowser} {
+		endpoint, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			_ = ln.Close()
+			for _, opened := range clientListeners {
+				_ = opened.Close()
+			}
+			return 0, fmt.Errorf("无法建立 %s 的本地守护入口: %w", client, err)
+		}
+		clientListeners[client] = endpoint
+	}
+
 	b.mu.Lock()
 	b.listener = ln
+	b.clientListeners = clientListeners
 	b.boundPort = bound
 	b.upstreamPort = upstreamPort
 	b.upstreamProto = proto
@@ -308,6 +369,9 @@ func (b *CircuitBreaker) Start(preferredPort, upstreamPort int, proto UpstreamPr
 	b.mu.Unlock()
 
 	go b.acceptLoop(ln)
+	for _, endpoint := range clientListeners {
+		go b.acceptLoop(endpoint)
+	}
 	return bound, nil
 }
 
@@ -315,25 +379,32 @@ func (b *CircuitBreaker) Stop() {
 	b.mu.Lock()
 	ln := b.listener
 	b.listener = nil
+	clientListeners := b.clientListeners
+	b.clientListeners = nil
+	clear(b.verifiedClients)
 	b.boundPort = 0
-	var toKill []*tunnelPair
-	for k, p := range b.active {
-		toKill = append(toKill, p)
-		delete(b.active, k)
-	}
+	toKill := b.detachTunnelsLocked()
 	b.mu.Unlock()
 
 	if ln != nil {
 		_ = ln.Close()
 	}
-	for _, p := range toKill {
-		if p.client != nil {
-			_ = p.client.Close()
-		}
-		if p.upstream != nil {
-			_ = p.upstream.Close()
-		}
+	for _, endpoint := range clientListeners {
+		_ = endpoint.Close()
 	}
+	for _, p := range toKill {
+		p.close()
+	}
+}
+
+func (b *CircuitBreaker) detachTunnelsLocked() []*tunnelPair {
+	toKill := make([]*tunnelPair, 0, len(b.active))
+	for id, p := range b.active {
+		p.cancel()
+		toKill = append(toKill, p)
+		delete(b.active, id)
+	}
+	return toKill
 }
 
 func (b *CircuitBreaker) acceptLoop(ln net.Listener) {
@@ -342,26 +413,65 @@ func (b *CircuitBreaker) acceptLoop(ln net.Listener) {
 		if err != nil {
 			return
 		}
-		go b.handleClient(conn)
+		go b.handleClient(conn, ln)
 	}
 }
 
-func (b *CircuitBreaker) register(client, upstream net.Conn) uint64 {
+type admission struct {
+	id    uint64
+	ctx   context.Context
+	gate  GateState
+	port  int
+	proto UpstreamProtocol
+}
+
+func (b *CircuitBreaker) admit(client net.Conn, source net.Listener) admission {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var route GuardClient
+	if b.listener != source {
+		for client, endpoint := range b.clientListeners {
+			if endpoint == source {
+				route = client
+				break
+			}
+		}
+	}
+	if b.listener == nil || (b.listener != source && route == "") {
+		return admission{gate: GateState{TripReason: "守卫已停止"}}
+	}
+	if !b.gate.Open {
+		return admission{gate: b.gate}
+	}
+
+	// Track and give cancellation to the request before it dials the upstream.
+	ctx, cancel := context.WithCancel(context.Background())
 	b.nextID++
-	id := b.nextID
-	b.active[id] = &tunnelPair{client: client, upstream: upstream}
-	return id
+	b.active[b.nextID] = &tunnelPair{client: client, cancel: cancel, route: route}
+	return admission{id: b.nextID, ctx: ctx, gate: b.gate, port: b.upstreamPort, proto: b.upstreamProto}
+}
+
+func (b *CircuitBreaker) attachUpstream(id uint64, upstream net.Conn) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	pair := b.active[id]
+	if pair == nil {
+		return false
+	}
+	pair.upstream = upstream
+	return true
 }
 
 func (b *CircuitBreaker) unregister(id uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.active, id)
+	if pair := b.active[id]; pair != nil {
+		pair.cancel()
+		delete(b.active, id)
+	}
 }
 
-func (b *CircuitBreaker) handleClient(client net.Conn) {
+func (b *CircuitBreaker) handleClient(client net.Conn, source net.Listener) {
 	defer client.Close()
 	startedAt := time.Now()
 	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -396,11 +506,8 @@ func (b *CircuitBreaker) handleClient(client net.Conn) {
 		return
 	}
 
-	b.mu.Lock()
-	gate := b.gate
-	upPort := b.upstreamPort
-	upProto := b.upstreamProto
-	b.mu.Unlock()
+	request := b.admit(client, source)
+	gate := request.gate
 
 	if !gate.Open {
 		writeSimpleHTTP(client, "503 Service Unavailable", "text/plain; charset=utf-8",
@@ -414,8 +521,13 @@ func (b *CircuitBreaker) handleClient(client net.Conn) {
 		return
 	}
 
-	upstream, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", upPort), 5*time.Second)
+	defer b.unregister(request.id)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	upstream, err := dialer.DialContext(request.ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", request.port))
 	if err != nil {
+		if request.ctx.Err() != nil {
+			return
+		}
 		writeSimpleHTTP(client, "502 Bad Gateway", "text/plain; charset=utf-8", nil, "Unable to reach upstream proxy.\n")
 		b.recordAudit(AuditEntry{
 			ID: fmt.Sprintf("%d", time.Now().UnixNano()), StartedAt: startedAt, EndedAt: time.Now(),
@@ -430,13 +542,21 @@ func (b *CircuitBreaker) handleClient(client net.Conn) {
 	}
 	defer upstream.Close()
 
-	id := b.register(client, upstream)
-	defer b.unregister(id)
+	if !b.attachUpstream(request.id, upstream) {
+		return
+	}
 
+	var confirmForwarding func()
+	if isClaude {
+		confirmForwarding = func() { b.confirmClientForwarding(request.id) }
+	}
 	var upBytes, downBytes int64
 	if req.Method == http.MethodConnect {
-		if upProto == ProtoSOCKS5 {
+		if request.proto == ProtoSOCKS5 {
 			if err := socks5Connect(upstream, host, port); err != nil {
+				if request.ctx.Err() != nil {
+					return
+				}
 				writeSimpleHTTP(client, "502 Bad Gateway", "text/plain; charset=utf-8", nil, "SOCKS5 upstream error: "+err.Error()+"\n")
 				b.recordAudit(AuditEntry{
 					ID: fmt.Sprintf("%d", time.Now().UnixNano()), StartedAt: startedAt, EndedAt: time.Now(),
@@ -451,6 +571,9 @@ func (b *CircuitBreaker) handleClient(client net.Conn) {
 			}
 		} else {
 			if err := httpConnectHandshake(upstream, host, port); err != nil {
+				if request.ctx.Err() != nil {
+					return
+				}
 				writeSimpleHTTP(client, "502 Bad Gateway", "text/plain; charset=utf-8", nil, "HTTP upstream error: "+err.Error()+"\n")
 				b.recordAudit(AuditEntry{
 					ID: fmt.Sprintf("%d", time.Now().UnixNano()), StartedAt: startedAt, EndedAt: time.Now(),
@@ -465,18 +588,19 @@ func (b *CircuitBreaker) handleClient(client net.Conn) {
 			}
 		}
 
-		// Re-check breaker right before establishing tunnel
-		if !b.Gate().Open {
-			writeSimpleHTTP(client, "503 Service Unavailable", "text/plain; charset=utf-8", nil, "Breaker tripped during handshake.\n")
+		if request.ctx.Err() != nil {
 			return
 		}
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		upBytes, downBytes = relayBidirectional(br, client, upstream)
+		upBytes, downBytes = relayBidirectional(br, client, upstream, confirmForwarding)
 	} else {
-		if upProto == ProtoSOCKS5 {
+		if request.proto == ProtoSOCKS5 {
 			if err := socks5Connect(upstream, host, port); err != nil {
+				if request.ctx.Err() != nil {
+					return
+				}
 				writeSimpleHTTP(client, "502 Bad Gateway", "text/plain; charset=utf-8", nil, "SOCKS5 upstream error.\n")
 				return
 			}
@@ -491,7 +615,7 @@ func (b *CircuitBreaker) handleClient(client net.Conn) {
 				return
 			}
 		}
-		upBytes, downBytes = relayBidirectional(br, client, upstream)
+		upBytes, downBytes = relayBidirectional(br, client, upstream, confirmForwarding)
 	}
 
 	b.recordAudit(AuditEntry{
@@ -654,7 +778,21 @@ func socks5Connect(upstream net.Conn, host string, port int) error {
 	return nil
 }
 
-func relayBidirectional(clientReader *bufio.Reader, client, upstream net.Conn) (int64, int64) {
+type observedWriter struct {
+	io.Writer
+	firstForwarded func()
+}
+
+func (w *observedWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n > 0 && w.firstForwarded != nil {
+		w.firstForwarded()
+		w.firstForwarded = nil
+	}
+	return n, err
+}
+
+func relayBidirectional(clientReader *bufio.Reader, client, upstream net.Conn, firstForwarded func()) (int64, int64) {
 	var wg sync.WaitGroup
 	var upBytes, downBytes int64
 	wg.Add(2)
@@ -668,7 +806,11 @@ func relayBidirectional(clientReader *bufio.Reader, client, upstream net.Conn) (
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(client, upstream)
+		var downstream io.Writer = client
+		if firstForwarded != nil {
+			downstream = &observedWriter{Writer: client, firstForwarded: firstForwarded}
+		}
+		n, _ := io.Copy(downstream, upstream)
 		downBytes = n
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
