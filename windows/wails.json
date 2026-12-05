@@ -1,0 +1,20 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "ClaudeEnvironmentCheck",
+  "outputfilename": "ClaudeEnvironmentCheck",
+  "frontend:install": "",
+  "frontend:build": "",
+  "wailsjsdir": "./frontend",
+  "assetdir": "./internal/webui/assets",
+  "author": {
+    "name": "clipsone"
+  },
+  "info": {
+    "companyName": "ClaudeEnvCheck",
+    "productName": "Claude 环境体检",
+    "productVersion": "1.3.0",
+    "copyright": "Copyright (c) 2026 clipsone",
+    "comments": "Claude 本地熔断守卫、代理共生与全链路环境体检工具"
+  },
+  "nsisType": "multiple"
+}

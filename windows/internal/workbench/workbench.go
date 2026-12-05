@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/clipsone/claude-env-check/windows/internal/regions"
+	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 )
 
 const WrapperMarker = "REM CLAUDE-ENV-CHECK-MANAGED-WRAPPER-V1"
@@ -156,16 +158,33 @@ func LaunchBrowser(spec LaunchSpec) (*exec.Cmd, error) {
 
 func DiscoverClaudeDesktopExe() string {
 	localApp := os.Getenv("LOCALAPPDATA")
+	pf := os.Getenv("ProgramFiles")
 	candidates := []string{
 		filepath.Join(localApp, "AnthropicClaude", "claude.exe"),
 		filepath.Join(localApp, "Programs", "claude-desktop", "Claude.exe"),
+		filepath.Join(localApp, "Programs", "Claude", "Claude.exe"),
+		filepath.Join(pf, "Claude", "Claude.exe"),
+		filepath.Join(localApp, "Microsoft", "WindowsApps", "claude.exe"),
+	}
+	if localApp != "" {
+		if matches, err := filepath.Glob(filepath.Join(localApp, "AnthropicClaude", "app-*", "claude.exe")); err == nil && len(matches) > 0 {
+			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+			candidates = append(candidates, matches...)
+		}
 	}
 	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 			return p
 		}
 	}
 	return ""
+}
+
+func IsClaudeDesktopRunning() bool {
+	return sysenv.IsProcessRunningByName("claude.exe", "Claude.exe")
 }
 
 func LaunchClaudeDesktopAligned(exePath, stateDir string, proxyPort int, countryCode, geoTZ string, isolated bool) (*exec.Cmd, error) {

@@ -6,8 +6,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/clipsone/claude-env-check/windows/internal/proxy"
 )
 
 func TestProbeTimeoutIsUnconfirmedInVerdict(t *testing.T) {
@@ -39,5 +43,129 @@ func TestGuardSettingsRecoveryKeepsBackupWhenSettingsAreUnreadable(t *testing.T)
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "claude-settings-backup.json")); err != nil {
 		t.Fatalf("failed restoration discarded the original backup: %v", err)
+	}
+}
+
+func TestTimeZoneAlignmentWithEmbeddedTZData(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("embedded tzdata failed to load Asia/Shanghai: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, shanghai)
+
+	// Singapore (UTC+8) matches Shanghai (UTC+8) -> ok, zero false positive
+	sg := buildTimeZoneReading(now, true, "Asia/Singapore", "")
+	if sg.Severity != "ok" {
+		t.Fatalf("UTC+8 Singapore should match UTC+8 cleanly, got %+v", sg)
+	}
+
+	// US East differs by 12h -> caution unless process TZ is aligned
+	ny := buildTimeZoneReading(now, true, "America/New_York", "")
+	if ny.Severity != "caution" || !strings.Contains(ny.Detail, "12 小时") {
+		t.Fatalf("expected 12h diff caution for America/New_York, got %+v", ny)
+	}
+
+	// Process-level TZ aligned -> ok
+	nyAligned := buildTimeZoneReading(now, true, "America/New_York", "America/New_York")
+	if nyAligned.Severity != "ok" {
+		t.Fatalf("process-aligned TZ should be ok, got %+v", nyAligned)
+	}
+}
+
+func TestIPv6AndDNSAndExitQualityReadings(t *testing.T) {
+	// No IPv6 on IPv4-only proxy -> ok (no leak)
+	noV6 := buildIPv6Reading(true, DualStackReport{}, MultiSourceGeo{PrimaryCountry: "US"})
+	if noV6.Severity != "ok" {
+		t.Fatalf("no public IPv6 should be ok, got %+v", noV6)
+	}
+	// Unsupported IPv6 leak -> danger
+	leakV6 := buildIPv6Reading(true, DualStackReport{
+		IPv6:    "240e:1234::1",
+		IPv6Geo: &GeoSource{CountryCode: "CN"},
+	}, MultiSourceGeo{PrimaryCountry: "US"})
+	if leakV6.Severity != "danger" {
+		t.Fatalf("CN IPv6 leak must be danger, got %+v", leakV6)
+	}
+
+	// DNS leak: CN resolver without explicit proxy -> danger; with explicit proxy (no TUN) -> caution
+	cnDNS := DNSProbeReport{
+		RecursiveResolverIP: "223.5.5.5",
+		ProbeSource:         "whoami.ds.akahelp.net",
+		ResolverGeo:         &GeoSource{CountryCode: "CN", Org: "Alibaba"},
+	}
+	if r := buildDNSReading(true, cnDNS, MultiSourceGeo{PrimaryCountry: "US"}, false); r.Severity != "danger" {
+		t.Fatalf("CN recursive DNS without proxy must be danger, got %+v", r)
+	}
+	if r := buildDNSReading(true, cnDNS, MultiSourceGeo{PrimaryCountry: "US"}, true); r.Severity != "caution" {
+		t.Fatalf("CN recursive DNS on proxy-only mode should be caution, got %+v", r)
+	}
+
+	// Hosting ASN quality -> caution
+	hq := buildExitQualityReading(true, MultiSourceGeo{PrimaryIP: "1.2.3.4", ASN: 16509, Org: "Amazon AWS", NetworkKind: "hosting"})
+	if hq.Severity != "caution" {
+		t.Fatalf("hosting exit quality should be caution, got %+v", hq)
+	}
+}
+
+func TestClaudeAuditDetectsBrokenConfigDeadPortNoProxyAndConflicts(t *testing.T) {
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Find a closed ephemeral port to simulate dead local proxy port
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	settingsJSON := `{"env":{"HTTPS_PROXY":"http://127.0.0.1:` + strconv.Itoa(deadPort) + `","NO_PROXY":"localhost,anthropic.com"}}`
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.local.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://custom.example"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	audit := InspectClaudeAudit(home)
+	if len(audit.DeadLocalPorts) != 1 || audit.DeadLocalPorts[0] != deadPort {
+		t.Fatalf("expected dead port %d, got %+v", deadPort, audit.DeadLocalPorts)
+	}
+	if len(audit.DangerousNoProxy) != 1 || audit.DangerousNoProxy[0] != "anthropic.com" {
+		t.Fatalf("expected dangerous NO_PROXY anthropic.com, got %+v", audit.DangerousNoProxy)
+	}
+	if len(audit.LocalSettingsOverrides) != 1 || audit.LocalSettingsOverrides[0] != "ANTHROPIC_BASE_URL" {
+		t.Fatalf("expected settings.local.json override, got %+v", audit.LocalSettingsOverrides)
+	}
+
+	cfgR := buildClaudeProxyConfigReading(audit)
+	if cfgR.Severity != "danger" {
+		t.Fatalf("dead local port must produce danger reading, got %+v", cfgR)
+	}
+	confR := buildConfigConflictsReading(audit)
+	if confR.Severity != "caution" {
+		t.Fatalf("local settings override must produce caution reading, got %+v", confR)
+	}
+}
+
+func TestCaptureProducesAll20ReadingsAndMarkdownReport(t *testing.T) {
+	home := t.TempDir()
+	snap := Capture(context.Background(), false, 0, proxy.ProtoHTTP, "离线测试", nil, home)
+	if len(snap.Readings) != 20 {
+		t.Fatalf("expected 20 readings matching macOS parity, got %d", len(snap.Readings))
+	}
+	counts := map[string]int{}
+	for _, r := range snap.Readings {
+		counts[r.Category]++
+	}
+	if counts["egress"] != 8 || counts["network"] != 4 || counts["claude"] != 4 || counts["local"] != 4 {
+		t.Fatalf("unexpected category distribution: %+v", counts)
+	}
+	md := snap.MarkdownReport("1.3.0")
+	if !strings.Contains(md, "Claude 环境体检报告 (v1.3.0") || !strings.Contains(md, "IPv6 双栈防泄漏") {
+		t.Fatalf("markdown report missing expected sections: %s", md)
 	}
 }

@@ -1,9 +1,19 @@
 # Build artifacts & packaged installers
-build/
+/build/
 *.app/
 *.dmg
 *.pkg
 *.exe
+
+# Wails generated intermediates
+windows/build/bin/
+windows/build/windows/icon.ico
+windows/build/windows/info.json
+windows/build/windows/wails.exe.manifest
+windows/build/windows/installer/tmp/
+windows/build/windows/installer/wails_tools.nsh
+windows/frontend/wailsjs/
+windows/*.syso
 
 # macOS & IDE metadata
 .DS_Store

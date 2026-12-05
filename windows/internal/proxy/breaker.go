@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 )
 
 type UpstreamProtocol string
@@ -831,17 +833,70 @@ func writeSimpleHTTP(conn net.Conn, status, contentType string, extra map[string
 	_, _ = io.WriteString(conn, sb.String())
 }
 
-// MakeHTTPClient creates an HTTP client optionally routed through a local HTTP or SOCKS5 proxy port.
+// ProxyTarget describes how outbound diagnostic HTTP probes should connect.
+// When Direct is true, system and environment proxies are bypassed.
+// When Port > 0, probes route through Host (default 127.0.0.1):Port using Proto.
+// Otherwise probes inherit the OS system proxy (Windows WinINet registry + env vars).
+type ProxyTarget struct {
+	Host   string
+	Port   int
+	Proto  UpstreamProtocol
+	Direct bool
+}
+
+// MakeDirectHTTPClient creates an HTTP client that strictly bypasses proxies (for localhost controllers).
+func MakeDirectHTTPClient(timeout time.Duration) *http.Client {
+	return MakeHTTPClientWithTarget(ProxyTarget{Direct: true}, timeout)
+}
+
+// MakeHTTPClient creates an HTTP client routed through a local HTTP/SOCKS5 proxy port,
+// or inheriting the Windows system proxy / environment proxy when proxyPort == 0.
 func MakeHTTPClient(proxyPort int, proto UpstreamProtocol, timeout time.Duration) *http.Client {
+	if proxyPort > 0 {
+		return MakeHTTPClientWithTarget(ProxyTarget{Host: "127.0.0.1", Port: proxyPort, Proto: proto}, timeout)
+	}
+	return MakeHTTPClientWithTarget(ProxyTarget{}, timeout)
+}
+
+// MakeHTTPClientWithTarget builds an HTTP client honoring explicit proxy targets or Windows WinINet/env system proxy.
+func MakeHTTPClientWithTarget(target ProxyTarget, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: timeout,
+		DialContext: (&net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: 0,
+		}).DialContext,
 	}
-	if proxyPort > 0 {
+
+	host := strings.TrimSpace(target.Host)
+	port := target.Port
+	proto := target.Proto
+
+	if !target.Direct && port == 0 {
+		if sys := sysenv.ReadSystemProxy(); sys.Enabled && sys.Host != "" && sys.Port > 0 {
+			host = sys.Host
+			port = sys.Port
+			if sys.Protocol == sysenv.ProtoSOCKS5 {
+				proto = ProtoSOCKS5
+			} else {
+				proto = ProtoHTTP
+			}
+		} else {
+			tr.Proxy = http.ProxyFromEnvironment
+		}
+	}
+
+	if !target.Direct && port > 0 {
+		if host == "" {
+			host = "127.0.0.1"
+		}
 		if proto == ProtoSOCKS5 {
+			proxyAddr := net.JoinHostPort(host, strconv.Itoa(port))
+			tr.Proxy = nil
 			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				d := net.Dialer{Timeout: timeout}
-				conn, err := d.DialContext(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+				conn, err := d.DialContext(ctx, "tcp", proxyAddr)
 				if err != nil {
 					return nil, err
 				}
@@ -858,10 +913,11 @@ func MakeHTTPClient(proxyPort int, proto UpstreamProtocol, timeout time.Duration
 				return conn, nil
 			}
 		} else {
-			u, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort))
+			u, _ := url.Parse("http://" + net.JoinHostPort(host, strconv.Itoa(port)))
 			tr.Proxy = http.ProxyURL(u)
 		}
 	}
+
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,

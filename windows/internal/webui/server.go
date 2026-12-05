@@ -3,12 +3,14 @@ package webui
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,11 +22,17 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/diagnostics"
 	"github.com/clipsone/claude-env-check/windows/internal/proxy"
 	"github.com/clipsone/claude-env-check/windows/internal/regions"
+	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 	"github.com/clipsone/claude-env-check/windows/internal/tray"
 	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
-//go:embed index.html
+const AppVersion = "1.3.0"
+
+//go:embed assets
+var Assets embed.FS
+
+//go:embed assets/index.html
 var indexHTML string
 
 type GuardStatus struct {
@@ -42,6 +50,12 @@ type GuardStatus struct {
 	ActiveTunnels       int                    `json:"activeTunnels"`
 	Note                string                 `json:"note,omitempty"`
 	Error               string                 `json:"error,omitempty"`
+}
+
+type ProbeRouteResult struct {
+	Port  int
+	Proto proxy.UpstreamProtocol
+	Label string
 }
 
 type Engine struct {
@@ -63,6 +77,9 @@ type Engine struct {
 	scriptTargets []clash.ScriptTarget
 	browsers      []workbench.BrowserInfo
 	desktopExe    string
+	routeMode     string // auto | system | proxy
+	manualPort    int
+	scanning      bool
 
 	guard         GuardStatus
 	pinnedCountry string
@@ -72,6 +89,7 @@ type Engine struct {
 	stopWatchCh   chan struct{}
 	token         string
 	baseURL       string
+	mux           *http.ServeMux
 	httpServer    *http.Server
 }
 
@@ -95,12 +113,14 @@ func NewEngine() *Engine {
 		audit:              proxy.NewAuditLog(stateDir),
 		history:            diagnostics.NewExitHistoryStore(stateDir),
 		token:              token,
+		routeMode:          "auto",
 		workbenchProcesses: make(map[proxy.GuardClient]*exec.Cmd),
 		guard:              GuardStatus{InjectLocale: true, UpstreamProtocol: proxy.ProtoHTTP},
 	}
 	e.breaker = proxy.NewCircuitBreaker(e.audit, func(reason string) {
 		e.RecheckGuard(false)
 	})
+	e.mux = e.buildMux()
 	e.RefreshSymbiosis()
 	e.browsers = workbench.DiscoverWindowsBrowsers()
 	e.desktopExe = workbench.DiscoverClaudeDesktopExe()
@@ -108,12 +128,7 @@ func NewEngine() *Engine {
 	return e
 }
 
-func (e *Engine) StartHTTPServer() (string, error) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	e.baseURL = "http://" + ln.Addr().String()
+func (e *Engine) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", e.handleIndex)
 	mux.HandleFunc("/api/state", e.auth(e.handleState))
@@ -132,9 +147,67 @@ func (e *Engine) StartHTTPServer() (string, error) {
 	mux.HandleFunc("/api/workbench/autostart", e.auth(e.handleWorkbenchAutoStart))
 	mux.HandleFunc("/api/history/clear", e.auth(e.handleClearHistory))
 	mux.HandleFunc("/api/audit/clear", e.auth(e.handleClearAudit))
+	mux.HandleFunc("/api/report/markdown", e.auth(e.handleMarkdownReport))
 	mux.HandleFunc("/api/audit/csv", e.handleAuditCSV)
+	return mux
+}
 
-	e.httpServer = &http.Server{Handler: mux}
+func (e *Engine) Handler() http.Handler {
+	return e.mux
+}
+
+// CallAPI executes an internal API request in-process for Wails v2 native bindings (no TCP socket / no WebView2 POST quirks).
+func (e *Engine) CallAPI(method, path, bodyJSON string) (string, error) {
+	if !strings.HasPrefix(path, "/api/") {
+		return "", errors.New("invalid API path")
+	}
+	if method == "" {
+		method = http.MethodGet
+	}
+	var bodyReader *strings.Reader
+	if bodyJSON != "" {
+		bodyReader = strings.NewReader(bodyJSON)
+	} else {
+		bodyReader = strings.NewReader("")
+	}
+	req := httptest.NewRequest(method, path, bodyReader)
+	req.Header.Set("X-Guard-Token", e.token)
+	if bodyJSON != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	e.mux.ServeHTTP(rec, req)
+	respBody := rec.Body.String()
+	if rec.Code >= 400 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(respBody), &errObj) == nil && errObj.Error != "" {
+			return "", errors.New(errObj.Error)
+		}
+		return "", fmt.Errorf("HTTP %d", rec.Code)
+	}
+	return respBody, nil
+}
+
+func (e *Engine) ExportAuditCSV() string {
+	return e.audit.ExportCSV()
+}
+
+func (e *Engine) MarkdownReport() string {
+	e.mu.Lock()
+	snap := e.snapshot
+	e.mu.Unlock()
+	return snap.MarkdownReport(AppVersion)
+}
+
+func (e *Engine) StartHTTPServer() (string, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	e.baseURL = "http://" + ln.Addr().String()
+	e.httpServer = &http.Server{Handler: e.mux}
 	go func() { _ = e.httpServer.Serve(ln) }()
 	return e.baseURL, nil
 }
@@ -148,6 +221,18 @@ func (e *Engine) Shutdown() {
 		defer cancel()
 		_ = e.httpServer.Shutdown(ctx)
 	}
+}
+
+// OnSystemResume applies fail-closed protection when Windows wakes from sleep/hibernate.
+func (e *Engine) OnSystemResume() {
+	e.mu.Lock()
+	running := e.guard.Running
+	e.mu.Unlock()
+	if !running {
+		return
+	}
+	e.trip("检测到系统休眠唤醒，已预熔断并复检出口…")
+	go e.RecheckGuard(false)
 }
 
 func (e *Engine) AutoStartGuardIfReady() {
@@ -169,19 +254,148 @@ func (e *Engine) AutoStartGuardIfReady() {
 	}
 }
 
+// ResolveProbeTarget picks the exact outbound route for online diagnostics based on routeMode and live environment.
+func ResolveProbeTarget(
+	routeMode string,
+	guardRunning bool,
+	guardPort int,
+	manualPort int,
+	settingsPort int,
+	sysProxy sysenv.SystemProxyConfig,
+	clients []clash.DiscoveredClient,
+	detectedPort int,
+) ProbeRouteResult {
+	mode := strings.ToLower(strings.TrimSpace(routeMode))
+	if mode == "" {
+		mode = "auto"
+	}
+
+	pickClientProto := func(port int) (proxy.UpstreamProtocol, string) {
+		for _, c := range clients {
+			if c.Port == port {
+				if !c.SupportsHTTP && c.SupportsS5 {
+					return proxy.ProtoSOCKS5, c.ClientName
+				}
+				return proxy.ProtoHTTP, c.ClientName
+			}
+		}
+		return proxy.ProtoHTTP, ""
+	}
+
+	switch mode {
+	case "system":
+		if sysProxy.Enabled && sysProxy.ProxyURL != "" {
+			return ProbeRouteResult{Port: 0, Proto: proxy.ProtoHTTP, Label: "系统代理 " + sysProxy.ProxyURL}
+		}
+		return ProbeRouteResult{Port: 0, Proto: proxy.ProtoHTTP, Label: "系统网络路径（直连 / TUN）"}
+
+	case "proxy":
+		if guardRunning && guardPort > 0 {
+			return ProbeRouteResult{Port: guardPort, Proto: proxy.ProtoHTTP, Label: fmt.Sprintf("保护代理 127.0.0.1:%d", guardPort)}
+		}
+		if manualPort >= 1 && manualPort <= 65535 {
+			proto, name := pickClientProto(manualPort)
+			if name != "" {
+				return ProbeRouteResult{Port: manualPort, Proto: proto, Label: fmt.Sprintf("指定代理 (%s) 127.0.0.1:%d", name, manualPort)}
+			}
+			return ProbeRouteResult{Port: manualPort, Proto: proto, Label: fmt.Sprintf("指定代理 127.0.0.1:%d", manualPort)}
+		}
+		if settingsPort > 0 {
+			proto, _ := pickClientProto(settingsPort)
+			return ProbeRouteResult{Port: settingsPort, Proto: proto, Label: fmt.Sprintf("Claude 配置代理 127.0.0.1:%d", settingsPort)}
+		}
+		if len(clients) > 0 {
+			c := clients[0]
+			proto := proxy.ProtoHTTP
+			if !c.SupportsHTTP && c.SupportsS5 {
+				proto = proxy.ProtoSOCKS5
+			}
+			return ProbeRouteResult{Port: c.Port, Proto: proto, Label: fmt.Sprintf("本地代理 (%s) 127.0.0.1:%d", c.ClientName, c.Port)}
+		}
+		if detectedPort > 0 {
+			return ProbeRouteResult{Port: detectedPort, Proto: proxy.ProtoHTTP, Label: fmt.Sprintf("本地代理 127.0.0.1:%d", detectedPort)}
+		}
+		return ProbeRouteResult{Port: 0, Proto: proxy.ProtoHTTP, Label: "系统网络路径（未发现本地代理）"}
+
+	default: // "auto"
+		if guardRunning && guardPort > 0 {
+			return ProbeRouteResult{Port: guardPort, Proto: proxy.ProtoHTTP, Label: fmt.Sprintf("保护代理 127.0.0.1:%d", guardPort)}
+		}
+		if settingsPort > 0 {
+			proto, _ := pickClientProto(settingsPort)
+			return ProbeRouteResult{Port: settingsPort, Proto: proto, Label: fmt.Sprintf("Claude 配置代理 127.0.0.1:%d", settingsPort)}
+		}
+		if sysProxy.Enabled && sysProxy.ProxyURL != "" {
+			return ProbeRouteResult{Port: 0, Proto: proxy.ProtoHTTP, Label: "系统代理 " + sysProxy.ProxyURL}
+		}
+		if len(clients) > 0 {
+			c := clients[0]
+			proto := proxy.ProtoHTTP
+			if !c.SupportsHTTP && c.SupportsS5 {
+				proto = proxy.ProtoSOCKS5
+			}
+			return ProbeRouteResult{Port: c.Port, Proto: proto, Label: fmt.Sprintf("自动发现代理 (%s) 127.0.0.1:%d", c.ClientName, c.Port)}
+		}
+		return ProbeRouteResult{Port: 0, Proto: proxy.ProtoHTTP, Label: "系统网络路径（直连 / TUN）"}
+	}
+}
+
 func (e *Engine) Scan(online bool) {
+	e.ScanWithOptions(online, "", 0)
+}
+
+func (e *Engine) ScanWithOptions(online bool, routeMode string, manualPort int) {
+	e.mu.Lock()
+	if routeMode != "" {
+		e.routeMode = routeMode
+	}
+	if manualPort > 0 {
+		e.manualPort = manualPort
+	}
+	activeMode := e.routeMode
+	activeManual := e.manualPort
+	needRefresh := online && len(e.clients) == 0 && !e.guard.Running
+	e.scanning = true
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		e.scanning = false
+		e.mu.Unlock()
+	}()
+
+	if needRefresh {
+		e.RefreshSymbiosis()
+	}
+
 	e.mu.Lock()
 	gPort := e.guard.GuardPort
 	running := e.guard.Running
+	clients := append([]clash.DiscoveredClient(nil), e.clients...)
+	detectedPort := e.guard.DetectedPort
 	e.mu.Unlock()
 
-	port := 0
-	route := "系统网络路径"
-	if running && gPort > 0 {
-		port = gPort
-		route = fmt.Sprintf("保护代理 127.0.0.1:%d", gPort)
+	sysProxy := sysenv.ReadSystemProxy()
+	cfgProxy, _ := diagnostics.ReadConfiguredProcessEnv(e.home)
+	settingsPort := diagnostics.ExtractLocalhostPort(cfgProxy)
+	if settingsPort > 0 {
+		if h, s := clash.ProbePortProtocols(settingsPort); !h && !s {
+			settingsPort = 0
+		}
 	}
-	snap := diagnostics.Capture(context.Background(), online, port, proxy.ProtoHTTP, route, e.history, e.home)
+
+	target := ResolveProbeTarget(activeMode, running, gPort, activeManual, settingsPort, sysProxy, clients, detectedPort)
+	if !online {
+		target.Port = 0
+		target.Proto = proxy.ProtoHTTP
+		if sysProxy.Enabled && sysProxy.ProxyURL != "" {
+			target.Label = "系统代理 " + sysProxy.ProxyURL
+		} else {
+			target.Label = "本机离线扫描"
+		}
+	}
+
+	snap := diagnostics.Capture(context.Background(), online, target.Port, target.Proto, target.Label, e.history, e.home)
 	e.mu.Lock()
 	e.snapshot = snap
 	e.mu.Unlock()
@@ -201,18 +415,26 @@ func (e *Engine) RefreshSymbiosis() {
 		}
 	}
 	targets := clash.InspectScriptTargets(e.appData, e.stateDir)
+	browsers := workbench.DiscoverWindowsBrowsers()
+	desktopExe := workbench.DiscoverClaudeDesktopExe()
 
 	e.mu.Lock()
 	e.clients = clients
 	e.clashSnap = snap
 	e.clashEP = activeEP
 	e.scriptTargets = targets
-	if e.guard.DetectedPort == 0 {
-		if len(clients) > 0 {
-			e.guard.DetectedPort = clients[0].Port
-		} else if snap != nil && snap.MixedPort > 0 {
-			e.guard.DetectedPort = snap.MixedPort
-		}
+	if len(browsers) > 0 {
+		e.browsers = browsers
+	}
+	if desktopExe != "" {
+		e.desktopExe = desktopExe
+	}
+	if len(clients) > 0 {
+		e.guard.DetectedPort = clients[0].Port
+	} else if snap != nil && snap.MixedPort > 0 {
+		e.guard.DetectedPort = snap.MixedPort
+	} else if sysProxy := sysenv.ReadSystemProxy(); sysProxy.Enabled && sysProxy.Port > 0 && sysenv.IsLoopbackHost(sysProxy.Host) {
+		e.guard.DetectedPort = sysProxy.Port
 	}
 	e.mu.Unlock()
 }
@@ -491,8 +713,13 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 	g := e.guard
 	g.ActiveTunnels = e.breaker.ActiveTunnels()
 	payload := map[string]any{
+		"version":             AppVersion,
 		"snapshot":            e.snapshot,
 		"guard":               g,
+		"routeMode":           e.routeMode,
+		"manualPort":          e.manualPort,
+		"scanning":            e.scanning,
+		"systemProxy":         sysenv.ReadSystemProxy(),
 		"clientRoutes":        e.clientRouteStatesLocked(g),
 		"clients":             e.clients,
 		"clash":               e.clashSnap,
@@ -510,11 +737,17 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 
 func (e *Engine) handleScan(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Online bool `json:"online"`
+		Online    bool   `json:"online"`
+		RouteMode string `json:"routeMode"`
+		ProxyPort int    `json:"proxyPort"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	e.Scan(body.Online)
+	e.ScanWithOptions(body.Online, body.RouteMode, body.ProxyPort)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (e *Engine) handleMarkdownReport(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"markdown": e.MarkdownReport()})
 }
 
 func (e *Engine) handleGuardStart(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -15,10 +16,10 @@ import (
 var appIconICO []byte
 
 type Callbacks struct {
-	OnOpen      func()
-	OnRecheck   func()
-	OnTrip      func()
-	OnQuit      func()
+	OnOpen    func()
+	OnRecheck func()
+	OnTrip    func()
+	OnQuit    func()
 }
 
 var (
@@ -26,47 +27,49 @@ var (
 	shell32  = syscall.NewLazyDLL("shell32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
-	procGetMessageW           = user32.NewProc("GetMessageW")
-	procTranslateMessage      = user32.NewProc("TranslateMessage")
-	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
-	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
-	procDestroyWindow         = user32.NewProc("DestroyWindow")
-	procLoadImageW            = user32.NewProc("LoadImageW")
-	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW           = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu           = user32.NewProc("DestroyMenu")
-	procGetCursorPos          = user32.NewProc("GetCursorPos")
-	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
-	procShellNotifyIconW      = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procGetMessageW         = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procPostMessageW        = user32.NewProc("PostMessageW")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procLoadImageW          = user32.NewProc("LoadImageW")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
 )
 
 const (
-	wmApp         = 0x8000
-	wmTrayIcon    = wmApp + 1
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmLButtonUp   = 0x0202
-	wmRButtonUp   = 0x0205
-	wmLButtonDbl  = 0x0203
+	wmDestroy    = 0x0002
+	wmClose      = 0x0010
+	wmCommand    = 0x0111
+	wmLButtonUp  = 0x0202
+	wmLButtonDbl = 0x0203
+	wmRButtonUp  = 0x0205
+	wmApp        = 0x8000
+	wmTrayIcon   = wmApp + 1
 
-	nimAdd        = 0x00000000
-	nimModify     = 0x00000001
-	nimDelete     = 0x00000002
-	nifMessage    = 0x00000001
-	nifIcon       = 0x00000002
-	nifTip        = 0x00000004
+	nimAdd     = 0x00000000
+	nimModify  = 0x00000001
+	nimDelete  = 0x00000002
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
 
-	imageIcon     = 1
+	imageIcon      = 1
 	lrLoadFromFile = 0x00000010
-	mfString      = 0x00000000
-	mfSeparator   = 0x00000800
-	tpmRightBtn   = 0x0002
-	tpmReturnCmd  = 0x0100
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
+	tpmRightBtn    = 0x0002
+	tpmReturnCmd   = 0x0100
 
 	cmdOpen    = 1001
 	cmdRecheck = 1002
@@ -113,20 +116,27 @@ type notifyIconDataW struct {
 }
 
 type Manager struct {
-	hwnd uintptr
-	nid  notifyIconDataW
-	cb   Callbacks
+	hwnd    uintptr
+	nid     notifyIconDataW
+	cb      Callbacks
 	icoPath string
 }
 
-var activeMgr *Manager
+var (
+	mgrMu     sync.Mutex
+	activeMgr *Manager
+)
+
+// StartAsync launches the Win32 system tray on a dedicated OS-locked thread so it coexists cleanly with Wails v2.
+func StartAsync(tooltip string, cb Callbacks) {
+	go Run(tooltip, cb)
+}
 
 func Run(tooltip string, cb Callbacks) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	m := &Manager{cb: cb}
-	activeMgr = m
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsName, _ := syscall.UTF16PtrFromString("ClaudeEnvCheckTrayWindow")
@@ -142,9 +152,11 @@ func Run(tooltip string, cb Callbacks) {
 		0, uintptr(unsafe.Pointer(clsName)), uintptr(unsafe.Pointer(clsName)),
 		0, 0, 0, 0, 0, 0, 0, hInst, 0,
 	)
+	if hwnd == 0 {
+		return
+	}
 	m.hwnd = hwnd
 
-	// Write embedded .ico to temp file for LoadImageW
 	icoPath := filepath.Join(os.TempDir(), "claude-env-check-tray.ico")
 	if os.WriteFile(icoPath, appIconICO, 0o600) == nil {
 		m.icoPath = icoPath
@@ -161,7 +173,11 @@ func Run(tooltip string, cb Callbacks) {
 		hIcon:            hIcon,
 	}
 	setTip(&m.nid, tooltip)
+
+	mgrMu.Lock()
+	activeMgr = m
 	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&m.nid)))
+	mgrMu.Unlock()
 
 	var message msg
 	for {
@@ -172,13 +188,22 @@ func Run(tooltip string, cb Callbacks) {
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&message)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&message)))
 	}
+
+	mgrMu.Lock()
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&m.nid)))
+	if activeMgr == m {
+		activeMgr = nil
+	}
+	mgrMu.Unlock()
+
 	if m.icoPath != "" {
 		_ = os.Remove(m.icoPath)
 	}
 }
 
 func UpdateTooltip(tooltip string) {
+	mgrMu.Lock()
+	defer mgrMu.Unlock()
 	if activeMgr == nil || activeMgr.hwnd == 0 {
 		return
 	}
@@ -187,8 +212,15 @@ func UpdateTooltip(tooltip string) {
 }
 
 func Quit() {
-	if activeMgr != nil && activeMgr.hwnd != 0 {
-		procDestroyWindow.Call(activeMgr.hwnd)
+	mgrMu.Lock()
+	var hwnd uintptr
+	if activeMgr != nil {
+		hwnd = activeMgr.hwnd
+	}
+	mgrMu.Unlock()
+	if hwnd != 0 {
+		// Post WM_CLOSE to the tray window's owning thread so DestroyWindow runs safely on that thread.
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
 	}
 }
 
@@ -213,7 +245,7 @@ func showMenu(hwnd uintptr) {
 		p, _ := syscall.UTF16PtrFromString(label)
 		procAppendMenuW.Call(hMenu, mfString, id, uintptr(unsafe.Pointer(p)))
 	}
-	appendStr(cmdOpen, "打开控制台 (Claude 环境体检)")
+	appendStr(cmdOpen, "打开主窗口 (Claude 环境体检)")
 	appendStr(cmdRecheck, "立即复检出口")
 	appendStr(cmdTrip, "紧急手动熔断")
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
@@ -227,27 +259,30 @@ func showMenu(hwnd uintptr) {
 }
 
 func handleCommand(cmd uintptr) {
-	if activeMgr == nil {
+	mgrMu.Lock()
+	m := activeMgr
+	mgrMu.Unlock()
+	if m == nil {
 		return
 	}
 	switch cmd {
 	case cmdOpen:
-		if activeMgr.cb.OnOpen != nil {
-			go activeMgr.cb.OnOpen()
+		if m.cb.OnOpen != nil {
+			go m.cb.OnOpen()
 		}
 	case cmdRecheck:
-		if activeMgr.cb.OnRecheck != nil {
-			go activeMgr.cb.OnRecheck()
+		if m.cb.OnRecheck != nil {
+			go m.cb.OnRecheck()
 		}
 	case cmdTrip:
-		if activeMgr.cb.OnTrip != nil {
-			go activeMgr.cb.OnTrip()
+		if m.cb.OnTrip != nil {
+			go m.cb.OnTrip()
 		}
 	case cmdQuit:
-		if activeMgr.cb.OnQuit != nil {
-			activeMgr.cb.OnQuit()
+		if m.cb.OnQuit != nil {
+			go m.cb.OnQuit()
 		}
-		procDestroyWindow.Call(activeMgr.hwnd)
+		procDestroyWindow.Call(m.hwnd)
 	}
 }
 
@@ -256,8 +291,11 @@ func wndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	case wmTrayIcon:
 		switch uint32(lParam) {
 		case wmLButtonDbl, wmLButtonUp:
-			if activeMgr != nil && activeMgr.cb.OnOpen != nil {
-				go activeMgr.cb.OnOpen()
+			mgrMu.Lock()
+			m := activeMgr
+			mgrMu.Unlock()
+			if m != nil && m.cb.OnOpen != nil {
+				go m.cb.OnOpen()
 			}
 		case wmRButtonUp:
 			showMenu(hwnd)
@@ -265,6 +303,9 @@ func wndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmCommand:
 		handleCommand(wParam & 0xFFFF)
+		return 0
+	case wmClose:
+		procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
 		procPostQuitMessage.Call(0)

@@ -3,34 +3,31 @@
 package workbench
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
-	"strings"
+
+	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 )
 
-const runRegKey = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 const runValueName = "ClaudeEnvCheck"
 
 func IsAutoStartEnabled() bool {
-	cmd := exec.Command("reg", "query", runRegKey, "/v", runValueName)
-	out, err := cmd.CombinedOutput()
-	return err == nil && strings.Contains(string(out), runValueName)
+	return sysenv.ReadAutoStart(runValueName)
 }
 
 func SetAutoStartEnabled(enabled bool) error {
 	if !enabled {
-		_ = exec.Command("reg", "delete", runRegKey, "/v", runValueName, "/f").Run()
-		return nil
+		return sysenv.WriteAutoStart(runValueName, false, "")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	val := fmt.Sprintf(`"%s" --silent`, exe)
-	return exec.Command("reg", "add", runRegKey, "/v", runValueName, "/t", "REG_SZ", "/d", val, "/f").Run()
+	return sysenv.WriteAutoStart(runValueName, true, exe)
 }
 
 func OpenURL(u string) {
-	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	sysenv.HideCmdWindow(cmd)
+	_ = cmd.Start()
 }

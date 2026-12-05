@@ -25,27 +25,61 @@ jobs:
           path: build/*.dmg
 
   windows:
-    name: Windows (Go Zero-Admin amd64)
+    name: Windows (Wails v2 WebView2 Desktop + x64 NSIS Installer)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version-file: windows/go.mod
+
       - name: Run Go Unit Tests
         working-directory: windows
         run: go test -v ./...
-      - name: Build Windows Standalone EXE
-        working-directory: windows
-        shell: bash
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
         run: |
-          VERSION="$(grep -A1 CFBundleShortVersionString ../Info.plist | tail -n1 | sed -E 's/.*<string>(.*)<\/string>.*/\1/')"
-          mkdir -p ../build
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "../build/Claude-Environment-Check-${VERSION}-windows-amd64.exe" ./cmd/claude-env-check
-      - name: Upload Windows EXE artifact
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+              "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install nsis -y --no-progress
+              "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Install Wails CLI v2
+        shell: pwsh
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+          $goBin = Join-Path (go env GOPATH) "bin"
+          $goBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Windows Desktop App & x64 NSIS Installer
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $plist = Get-Content ..\Info.plist -Raw
+          if ($plist -match '<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>') {
+            $version = $Matches[1]
+          } else {
+            throw "Failed to parse version from Info.plist"
+          }
+          wails build -clean -s -skipbindings -nsis -trimpath -v 2 -platform windows/amd64
+          $portable = "build\bin\ClaudeEnvironmentCheck.exe"
+          $installer = "build\bin\ClaudeEnvironmentCheck-amd64-installer.exe"
+          if (-not (Test-Path $portable)) { throw "Missing portable binary: $portable" }
+          if (-not (Test-Path $installer)) { throw "Missing NSIS installer: $installer" }
+          New-Item -ItemType Directory -Force -Path ..\build | Out-Null
+          Copy-Item $installer "..\build\Claude-Environment-Check-$version-windows-x64-setup.exe"
+          Copy-Item $portable  "..\build\Claude-Environment-Check-$version-windows-x64-portable.exe"
+          Get-ChildItem ..\build\*.exe
+
+      - name: Upload Windows x64 Installer & Portable EXE
         uses: actions/upload-artifact@v4
         with:
-          name: windows-exe
+          name: windows-x64
           path: build/*.exe
 
   release:

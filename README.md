@@ -1,11 +1,11 @@
-# Claude 环境体检 (v1.2.2 · macOS + Windows 双平台)
+# Claude 环境体检 (v1.3.0 · macOS + Windows 双平台)
 
 原生轻量级、零 Root / 零管理员权限的 **Claude 本地熔断守卫 + Clash/Mihomo 深度共生 + 多源 IP 黑名单投票 + 全家桶隔离工作台**：
 
 - **macOS 原生版（Apple Silicon macOS 13+）**：纯 Swift 6 / SwiftUI 原生应用（< 5 MB，零 Node.js，零 Root 守护进程，配备原生 Retina 应用图标）。
-- **Windows 原生版（Windows 10/11 amd64）**：纯 Go 零 CGO 静态单文件 `.exe`（零 DLL / 零 .NET / 零 Node 依赖，原生 Win32 系统托盘 + 本地加密令牌 Web 控制台，免 UAC 管理员权限）。
+- **Windows 原生桌面版（Windows 10/11 x64）**：Go + Wails v2（系统原生 Edge WebView2 独立桌面窗口 + Win32 系统托盘 + 单实例防重复打开 + 标准 **x64 NSIS 安装包**，同时提供便携版 `.exe`）。
 
-## 核心能力（v1.2.2 全平台闭环）
+## 核心能力（v1.3.0 全平台闭环）
 
 1. **联网与本机体检及多源黑名单核验**：
    - Anthropic 官方 **185 国**支持清单校验（新加坡/台湾/英/德/法/加/日/美等）；
@@ -36,7 +36,9 @@
 
 - **macOS (Apple Silicon, macOS 13+)**：下载 `Claude-Environment-Check-*-arm64.dmg`，拖入「应用程序」。
   - 首次打开若遇本地签名提示，在「访达 → 应用程序」中右键选择「打开」，或运行 `xattr -dr com.apple.quarantine "/Applications/Claude 环境体检.app"`。
-- **Windows (Windows 10/11 64 位)**：下载 `Claude-Environment-Check-*-windows-amd64.exe`，双击直接运行（无需安装，无需管理员权限，自动打开本地控制台并在右下角系统托盘常驻）。
+- **Windows (Windows 10/11 64 位)**：
+  - **推荐**：下载 `Claude-Environment-Check-*-windows-x64-setup.exe` 标准安装向导（自动创建桌面与开始菜单快捷方式、自动检查 WebView2 运行时、支持控制面板标准卸载）。
+  - **便携版**：也可下载 `Claude-Environment-Check-*-windows-x64-portable.exe` 双击直接打开独立桌面窗口。
 
 ## 本地测试与构建
 
@@ -49,9 +51,11 @@ bash test.sh
 bash build.sh --test --install --dmg
 ```
 
-### Windows (Go 1.22+，零第三方依赖)
+### Windows (Go + Wails v2 + NSIS)
 ```bash
 cd windows
 go test -v ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../build/Claude-Environment-Check-1.2.2-windows-amd64.exe ./cmd/claude-env-check
+
+# 在 Windows 上打包标准 x64 安装包 + 独立桌面程序（需安装 Wails v2 与 NSIS）
+wails build -clean -s -skipbindings -nsis -trimpath -platform windows/amd64
 ```

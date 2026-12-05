@@ -10,7 +10,7 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
-const appVersion = "1.2.2"
+const appVersion = "1.3.0"
 
 func main() {
 	silent := flag.Bool("silent", false, "Start silently in system tray and auto-start guard when proxy is ready")

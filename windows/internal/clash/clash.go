@@ -2,6 +2,7 @@ package clash
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 )
 
 const (
@@ -24,6 +29,8 @@ const (
 
 type DiscoveredClient struct {
 	ClientName   string `json:"clientName"`
+	ProcessName  string `json:"processName,omitempty"`
+	PID          uint32 `json:"pid,omitempty"`
 	Port         int    `json:"port"`
 	SupportsHTTP bool   `json:"supportsHTTP"`
 	SupportsS5   bool   `json:"supportsSOCKS5"`
@@ -33,6 +40,7 @@ type DiscoveredClient struct {
 type ControllerEndpoint struct {
 	ClientName string `json:"clientName"`
 	BaseURL    string `json:"baseURL"`
+	PipePath   string `json:"pipePath,omitempty"`
 	Secret     string `json:"-"`
 	MixedPort  int    `json:"mixedPort,omitempty"`
 }
@@ -167,12 +175,12 @@ func ProbePortProtocols(port int) (httpOK, socks5OK bool) {
 }
 
 func probeHTTPConnect(port int) bool {
-	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 350*time.Millisecond)
+	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 500*time.Millisecond)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(450 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(1800 * time.Millisecond))
 	_, _ = io.WriteString(conn, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
@@ -185,12 +193,12 @@ func probeHTTPConnect(port int) bool {
 }
 
 func probeSOCKS5(port int) bool {
-	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 350*time.Millisecond)
+	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 500*time.Millisecond)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(450 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(1000 * time.Millisecond))
 	_, _ = conn.Write([]byte{0x05, 0x01, 0x00})
 	reply := make([]byte, 2)
 	if _, err := io.ReadFull(conn, reply); err != nil {
@@ -199,68 +207,142 @@ func probeSOCKS5(port int) bool {
 	return reply[0] == 0x05 && (reply[1] == 0x00 || reply[1] == 0x02)
 }
 
+func isExcludedGuardPort(port int) bool {
+	return (port >= 17899 && port <= 17920) || port == 39080 || port == 39090 || port == 39091
+}
+
+var knownClientMatchers = []struct {
+	label    string
+	patterns []string
+}{
+	{"Clash Verge Rev", []string{"clash-verge", "clash verge", "verge-mihomo"}},
+	{"FlClash", []string{"flclash"}},
+	{"Mihomo Party", []string{"mihomo-party", "mihomo party"}},
+	{"Sparkle", []string{"sparkle"}},
+	{"v2rayN", []string{"v2rayn", "v2ray", "xray"}},
+	{"Hiddify", []string{"hiddify"}},
+	{"Karing", []string{"karing"}},
+	{"NekoRay / NekoBox", []string{"nekoray", "nekobox"}},
+	{"Sing-box", []string{"sing-box"}},
+	{"Clash Nyanpasu", []string{"nyanpasu"}},
+	{"Mihomo / Clash", []string{"mihomo", "clash-meta", "clash"}},
+}
+
+func matchProxyClientName(procName, cmdPath string) (string, bool) {
+	haystack := strings.ToLower(procName + " " + cmdPath)
+	for _, m := range knownClientMatchers {
+		for _, p := range m.patterns {
+			if strings.Contains(haystack, p) {
+				return m.label, true
+			}
+		}
+	}
+	return "", false
+}
+
 func ScanRunningClients(appData string) []DiscoveredClient {
 	type cand struct {
-		name string
-		port int
+		name     string
+		procName string
+		pid      uint32
+		port     int
+		priority int
 	}
 	seen := map[int]bool{}
 	var candidates []cand
-	add := func(name string, p int) {
-		if p >= 1 && p <= 65535 && !seen[p] {
+	add := func(name, procName string, pid uint32, p, priority int) {
+		if p >= 1 && p <= 65535 && !isExcludedGuardPort(p) && !seen[p] {
 			seen[p] = true
-			candidates = append(candidates, cand{name, p})
+			candidates = append(candidates, cand{name, procName, pid, p, priority})
 		}
 	}
 
+	// 1. Live Windows loopback listening processes matching known proxy clients
+	for _, l := range sysenv.ListLoopbackTCPListeners() {
+		if label, ok := matchProxyClientName(l.ProcessName, l.CommandPath); ok {
+			add(label, l.ProcessName, l.PID, l.Port, 1)
+		}
+	}
+
+	// 2. Port declared by Windows System Proxy (WinINet) if loopback
+	if sysProxy := sysenv.ReadSystemProxy(); sysProxy.Enabled && sysProxy.Port > 0 && sysenv.IsLoopbackHost(sysProxy.Host) {
+		add("系统代理端口", "", 0, sysProxy.Port, 2)
+	}
+
+	// 3. Ports declared in discovered Clash/Mihomo controller configs
 	for _, ep := range DiscoverControllers(appData) {
 		if ep.MixedPort > 0 {
-			add(ep.ClientName, ep.MixedPort)
+			add(ep.ClientName, "", 0, ep.MixedPort, 3)
 		}
 	}
-	// Well-known Windows proxy ports
-	add("Clash Verge Rev / Mihomo", 7897)
-	add("Clash / Mihomo Party", 7890)
-	add("FlClash", 7890)
-	add("v2rayN (HTTP)", 10809)
-	add("v2rayN (SOCKS5)", 10808)
-	add("Hiddify / Sing-box", 12334)
-	add("Sing-box / SOCKS5", 1080)
-	add("ClashX / Proxy", 7891)
+
+	// 4. Well-known Windows proxy ports
+	add("Clash Verge Rev / Mihomo", "", 0, 7897, 4)
+	add("Clash / Mihomo Party / FlClash", "", 0, 7890, 4)
+	add("v2rayN (HTTP)", "", 0, 10809, 4)
+	add("v2rayN (SOCKS5)", "", 0, 10808, 4)
+	add("Hiddify / Sing-box", "", 0, 12334, 4)
+	add("NekoBox / Sing-box", "", 0, 2080, 4)
+	add("Sing-box / SOCKS5", "", 0, 1080, 4)
+	add("Clash / Proxy", "", 0, 7891, 4)
+
+	results := make([]*DiscoveredClient, len(candidates))
+	var wg sync.WaitGroup
+	for i, c := range candidates {
+		wg.Add(1)
+		go func(idx int, item cand) {
+			defer wg.Done()
+			h, s := ProbePortProtocols(item.port)
+			if !h && !s {
+				return
+			}
+			label := "HTTP"
+			if h && s {
+				label = "Mixed (HTTP + SOCKS5)"
+			} else if s {
+				label = "SOCKS5"
+			}
+			results[idx] = &DiscoveredClient{
+				ClientName:   item.name,
+				ProcessName:  item.procName,
+				PID:          item.pid,
+				Port:         item.port,
+				SupportsHTTP: h,
+				SupportsS5:   s,
+				Label:        label,
+			}
+		}(i, c)
+	}
+	wg.Wait()
 
 	var found []DiscoveredClient
-	for _, c := range candidates {
-		h, s := ProbePortProtocols(c.port)
-		if !h && !s {
-			continue
+	for _, r := range results {
+		if r != nil {
+			found = append(found, *r)
 		}
-		label := "HTTP"
-		if h && s {
-			label = "HTTP + SOCKS5"
-		} else if s {
-			label = "SOCKS5"
-		}
-		found = append(found, DiscoveredClient{
-			ClientName:   c.name,
-			Port:         c.port,
-			SupportsHTTP: h,
-			SupportsS5:   s,
-			Label:        label,
-		})
 	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].SupportsHTTP != found[j].SupportsHTTP {
+			return found[i].SupportsHTTP
+		}
+		return found[i].Port < found[j].Port
+	})
 	return found
 }
 
 var (
-	reExtCtl    = regexp.MustCompile(`(?m)^\s*external-controller\s*:\s*['"]?([^'"#\r\n]+)['"]?`)
-	reSecret    = regexp.MustCompile(`(?m)^\s*secret\s*:\s*['"]?([^'"#\r\n]*)['"]?`)
-	reMixedPort = regexp.MustCompile(`(?m)^\s*(?:mixed-port|verge_mixed_port)\s*:\s*([0-9]{2,5})`)
+	reExtCtl      = regexp.MustCompile(`(?m)^external-controller\s*:\s*['"]?([^'"#\r\n]+)['"]?`)
+	reExtCtlPipe  = regexp.MustCompile(`(?m)^external-controller-pipe\s*:\s*['"]?([^'"#\r\n]+)['"]?`)
+	reSecret      = regexp.MustCompile(`(?m)^secret\s*:\s*['"]?([^'"#\r\n]*)['"]?`)
+	reMixedPort   = regexp.MustCompile(`(?m)^(?:mixed-port|verge_mixed_port)\s*:\s*([0-9]{2,5})`)
+	reFallbackPrt = regexp.MustCompile(`(?m)^(?:port|socks-port)\s*:\s*([0-9]{2,5})`)
 )
 
 func DiscoverControllers(appData string) []ControllerEndpoint {
 	if appData == "" {
 		appData = defaultAppDataDir()
 	}
+	localAppData := os.Getenv("LOCALAPPDATA")
 	sources := []struct {
 		name  string
 		files []string
@@ -269,10 +351,20 @@ func DiscoverControllers(appData string) []ControllerEndpoint {
 			filepath.Join(appData, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"),
 			filepath.Join(appData, "io.github.clash-verge-rev.clash-verge-rev", "verge.yaml"),
 			filepath.Join(appData, "io.github.clash-verge-rev.clash-verge-rev", "config.yaml"),
+			filepath.Join(localAppData, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"),
+			filepath.Join(localAppData, "io.github.clash-verge-rev.clash-verge-rev", "config.yaml"),
+		}},
+		{"Clash Verge (旧版)", []string{
+			filepath.Join(appData, "io.github.zzzgydi.clash-verge", "clash-verge.yaml"),
+			filepath.Join(appData, "io.github.zzzgydi.clash-verge", "config.yaml"),
 		}},
 		{"Mihomo Party", []string{
-			filepath.Join(appData, "mihomo-party", "config.yaml"),
 			filepath.Join(appData, "mihomo-party", "work", "config.yaml"),
+			filepath.Join(appData, "mihomo-party", "config.yaml"),
+		}},
+		{"Sparkle", []string{
+			filepath.Join(appData, "sparkle", "work", "config.yaml"),
+			filepath.Join(appData, "sparkle", "config.yaml"),
 		}},
 		{"FlClash", []string{
 			filepath.Join(appData, "com.follow.clash", "config.yaml"),
@@ -281,15 +373,26 @@ func DiscoverControllers(appData string) []ControllerEndpoint {
 
 	seen := map[string]bool{}
 	var eps []ControllerEndpoint
+	secretsByClient := map[string]string{}
+	mixedByClient := map[string]int{}
+
 	for _, src := range sources {
-		var hostPort, secret string
+		var hostPort, pipePath, secret string
 		var mixed int
 		for _, f := range src.files {
+			if f == "" {
+				continue
+			}
 			raw, err := os.ReadFile(f)
 			if err != nil {
 				continue
 			}
 			txt := string(raw)
+			if pipePath == "" {
+				if m := reExtCtlPipe.FindStringSubmatch(txt); len(m) == 2 {
+					pipePath = strings.TrimSpace(m[1])
+				}
+			}
 			if hostPort == "" {
 				if m := reExtCtl.FindStringSubmatch(txt); len(m) == 2 {
 					hostPort = strings.TrimSpace(m[1])
@@ -303,7 +406,28 @@ func DiscoverControllers(appData string) []ControllerEndpoint {
 			if mixed == 0 {
 				if m := reMixedPort.FindStringSubmatch(txt); len(m) == 2 {
 					mixed, _ = strconv.Atoi(m[1])
+				} else if m := reFallbackPrt.FindStringSubmatch(txt); len(m) == 2 {
+					mixed, _ = strconv.Atoi(m[1])
 				}
+			}
+		}
+		if secret != "" {
+			secretsByClient[src.name] = secret
+		}
+		if mixed > 0 {
+			mixedByClient[src.name] = mixed
+		}
+		if pipePath != "" {
+			key := "pipe:" + strings.ToLower(pipePath)
+			if !seen[key] {
+				seen[key] = true
+				eps = append(eps, ControllerEndpoint{
+					ClientName: src.name,
+					BaseURL:    "pipe://" + strings.TrimPrefix(pipePath, `\\.\pipe\`),
+					PipePath:   pipePath,
+					Secret:     secret,
+					MixedPort:  mixed,
+				})
 			}
 		}
 		if hostPort != "" {
@@ -318,6 +442,18 @@ func DiscoverControllers(appData string) []ControllerEndpoint {
 			}
 		}
 	}
+
+	// Default Windows Named Pipes (e.g. Clash Verge Rev v2 Service Mode)
+	for _, pipeEP := range knownWindowsPipeEndpoints() {
+		key := "pipe:" + strings.ToLower(pipeEP.PipePath)
+		if !seen[key] {
+			seen[key] = true
+			pipeEP.Secret = secretsByClient[pipeEP.ClientName]
+			pipeEP.MixedPort = mixedByClient[pipeEP.ClientName]
+			eps = append(eps, pipeEP)
+		}
+	}
+
 	for _, fallback := range []string{"http://127.0.0.1:9097", "http://127.0.0.1:9090"} {
 		if !seen[fallback] {
 			seen[fallback] = true
@@ -328,12 +464,24 @@ func DiscoverControllers(appData string) []ControllerEndpoint {
 }
 
 func controllerRequest(ep ControllerEndpoint, method, path string, body []byte) ([]byte, error) {
-	c := &http.Client{Timeout: 2500 * time.Millisecond}
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		Proxy:             nil, // Never proxy localhost/named-pipe controller API calls
+	}
+	reqURL := strings.TrimRight(ep.BaseURL, "/") + path
+	if ep.PipePath != "" {
+		pipePath := ep.PipePath
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialNamedPipe(ctx, pipePath)
+		}
+		reqURL = "http://pipe.local" + path
+	}
+	c := &http.Client{Transport: tr, Timeout: 2500 * time.Millisecond}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(ep.BaseURL, "/")+path, reader)
+	req, err := http.NewRequest(method, reqURL, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +669,7 @@ func GenerateOverrideJS(preferredNode, entryFn string) string {
 		entryFn = "main"
 	}
 	nodeJSON, _ := json.Marshal(preferredNode)
-	return fmt.Sprintf(`// Claude Anti-Leak Global Extend Script (generated by Claude 环境体检 v1.2.2)
+	return fmt.Sprintf(`// Claude Anti-Leak Global Extend Script (generated by Claude 环境体检 v1.3.0)
 function %s(config) {
   const PREFERRED_NODE = %s;
   const rawNames = (config.proxies || []).map(p => p.name).filter(Boolean);
