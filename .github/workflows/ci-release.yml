@@ -82,6 +82,27 @@ jobs:
           name: windows-x64
           path: build/*.exe
 
+      - name: Run Real Windows Win32, System Proxy, Named Pipe & Live 20-Item E2E Tests
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $env:CLAUDE_ENV_WIN_E2E = "1"
+          go test -v -count=1 -run TestWindows ./internal
+
+      - name: Run Real NSIS Install, Native WebView2 GUI Launch, Screenshot & Uninstall Smoke Test
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem ..\build\*-windows-x64-setup.exe | Select-Object -First 1).FullName
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e_smoke.ps1 -SetupExe $setup -OutDir ..\build\e2e
+
+      - name: Upload Windows E2E Desktop Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-e2e-screenshots
+          path: build/e2e/*.png
+
   release:
     name: Stage GitHub Release draft
     needs: [ macos, windows ]
@@ -91,6 +112,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "{macos-dmg,windows-x64}"
           merge-multiple: true
       - name: Generate SHA256SUMS
         run: |
