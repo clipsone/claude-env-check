@@ -87,7 +87,7 @@ func TestIPv6AndDNSAndExitQualityReadings(t *testing.T) {
 		t.Fatalf("CN IPv6 leak must be danger, got %+v", leakV6)
 	}
 
-	// DNS leak: CN resolver without explicit proxy -> danger; with explicit proxy (no TUN) -> caution
+	// DNS leak: CN resolver without explicit proxy -> danger; with explicit proxy (no TUN) -> neutral (no false yellow alarm)
 	cnDNS := DNSProbeReport{
 		RecursiveResolverIP: "223.5.5.5",
 		ProbeSource:         "whoami.ds.akahelp.net",
@@ -96,8 +96,36 @@ func TestIPv6AndDNSAndExitQualityReadings(t *testing.T) {
 	if r := buildDNSReading(true, cnDNS, MultiSourceGeo{PrimaryCountry: "US"}, false); r.Severity != "danger" {
 		t.Fatalf("CN recursive DNS without proxy must be danger, got %+v", r)
 	}
-	if r := buildDNSReading(true, cnDNS, MultiSourceGeo{PrimaryCountry: "US"}, true); r.Severity != "caution" {
-		t.Fatalf("CN recursive DNS on proxy-only mode should be caution, got %+v", r)
+	if r := buildDNSReading(true, cnDNS, MultiSourceGeo{PrimaryCountry: "US"}, true); r.Severity != "neutral" {
+		t.Fatalf("CN recursive DNS on proxy-only mode should be neutral info, got %+v", r)
+	}
+
+	// Claude Web: Cloudflare 403 challenge when egress is supported and API is ok -> neutral; when API failed -> caution
+	webCF := buildWebReading(true, 403, 90, true, true, true, nil)
+	if webCF.Severity != "neutral" {
+		t.Fatalf("Cloudflare 403 challenge on healthy US exit should be neutral, got %+v", webCF)
+	}
+	webBad := buildWebReading(true, 403, 90, true, false, false, nil)
+	if webBad.Severity != "caution" {
+		t.Fatalf("403 on unsupported/broken exit must stay caution, got %+v", webBad)
+	}
+
+	// IPv6 timeout on working IPv4 proxy -> neutral (no dual-stack leak); when IPv4 also missing -> unconfirmed
+	v6OnV4Proxy := buildIPv6Reading(true, DualStackReport{IPv6Timeout: true}, MultiSourceGeo{PrimaryIP: "1.2.3.4", PrimaryCountry: "US"})
+	if v6OnV4Proxy.Severity != "neutral" {
+		t.Fatalf("IPv6 timeout on healthy IPv4 proxy should be neutral, got %+v", v6OnV4Proxy)
+	}
+	v6NoV4 := buildIPv6Reading(true, DualStackReport{IPv6Timeout: true}, MultiSourceGeo{})
+	if v6NoV4.Severity != "unconfirmed" {
+		t.Fatalf("IPv6 timeout without confirmed IPv4 must stay unconfirmed, got %+v", v6NoV4)
+	}
+
+	// Verdict must surface unconfirmed items explicitly in Actions
+	verdictUnconf := buildVerdict(true, "测试路径", []Reading{
+		{ID: "api", Title: "Claude API", Severity: "unconfirmed", Value: "无法确认", Detail: "请求超时"},
+	})
+	if len(verdictUnconf.Actions) != 1 || verdictUnconf.Actions[0].ID != "api" || verdictUnconf.Actions[0].Severity != "unconfirmed" {
+		t.Fatalf("unconfirmed item must be listed in verdict actions, got %+v", verdictUnconf.Actions)
 	}
 
 	// Hosting ASN quality -> caution

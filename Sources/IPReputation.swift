@@ -152,6 +152,10 @@ enum IPReputationProber {
 
         let flaggedNames = flaggedBL.map { "\($0.source)\($0.detail.map { "(\($0))" } ?? "")" }
         let checkedCount = checked.count
+        let allSpamhausRateLimited = !unavailable.isEmpty && unavailable.allSatisfy {
+            ($0.id == "spamhaus-zen" || $0.id == "spamhaus-drop") && ($0.detail?.contains("公共 DNS 限流") == true)
+        }
+        let quorumCleanWithSpamhausSkip = checkedCount >= 3 && allSpamhausRateLimited
 
         if isTor {
             severity = .danger
@@ -165,18 +169,22 @@ enum IPReputationProber {
             severity = .caution
             headline = "单源轻微命中（1/\(checkedCount)）"
             detail = "命中来源：\(flaggedNames.joined(separator: "、"))。"
-        } else if checkedCount == 0 || !unavailable.isEmpty {
+        } else if checkedCount == 0 || (!unavailable.isEmpty && !quorumCleanWithSpamhausSkip) {
             severity = .unconfirmed
             headline = "无法确认 · 黑名单探测未完成"
             detail = "已完成的来源未发现命中。"
         } else if !hostingVotes.isEmpty {
             severity = .ok
-            headline = "权威黑名单全绿（0/\(checkedCount) 命中）· 云/机房段"
+            headline = quorumCleanWithSpamhausSkip
+                ? "黑名单通过（0/\(checkedCount) 命中）· 云/机房段"
+                : "权威黑名单全绿（0/\(checkedCount) 命中）· 云/机房段"
             let hostNote = hostingVotes.compactMap(\.detail).joined(separator: "；")
             detail = "已检 \(checkedCount) 个权威库全部干净（\(checked.map(\.source).joined(separator: " / "))）；\(hostNote.isEmpty ? "ASN 特征偏向云/托管段" : hostNote)。"
         } else {
             severity = .ok
-            headline = "纯净 · 权威黑名单全绿（0/\(checkedCount) 命中）"
+            headline = quorumCleanWithSpamhausSkip
+                ? "纯净 · 实测 0/\(checkedCount) 命中（Spamhaus 公共 DNS 限流跳过）"
+                : "纯净 · 权威黑名单全绿（0/\(checkedCount) 命中）"
             let pblNote = votes.first(where: { $0.category == .residentialPBL })?.detail.map { " · \($0)" } ?? ""
             detail = "已检 \(checkedCount) 个权威黑名单与 Tor 库均未命中（\(checked.map(\.source).joined(separator: " / "))）\(pblNote)。"
         }

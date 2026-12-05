@@ -2,9 +2,12 @@ package reputation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,6 +157,7 @@ func ClassifyUCEProtect(ips []string) Vote {
 func Synthesize(ip string, votes []Vote) Report {
 	var checked []Vote
 	var unavailable []string
+	var unavailableVotes []Vote
 	var flagged []Vote
 	var hosting []Vote
 	isTor := false
@@ -169,6 +173,7 @@ func Synthesize(ip string, votes []Vote) Report {
 		}
 		if v.Outcome == "unavailable" {
 			unavailable = append(unavailable, v.Source+"："+v.Detail)
+			unavailableVotes = append(unavailableVotes, v)
 			continue
 		}
 		checked = append(checked, v)
@@ -183,6 +188,14 @@ func Synthesize(ip string, votes []Vote) Report {
 			if v.ID == "spamhaus-zen" || v.ID == "spamhaus-drop" {
 				isSpamhausSevere = true
 			}
+		}
+	}
+
+	allSpamhausRateLimited := len(unavailableVotes) > 0
+	for _, uv := range unavailableVotes {
+		if (uv.ID != "spamhaus-zen" && uv.ID != "spamhaus-drop") || !strings.Contains(uv.Detail, "公共 DNS 限流") {
+			allSpamhausRateLimited = false
+			break
 		}
 	}
 
@@ -210,6 +223,8 @@ func Synthesize(ip string, votes []Vote) Report {
 		HostingSignals:   len(hosting),
 	}
 
+	quorumCleanWithSpamhausSkip := checkedCount >= 3 && allSpamhausRateLimited
+
 	switch {
 	case isTor:
 		rep.Severity = "danger"
@@ -223,7 +238,7 @@ func Synthesize(ip string, votes []Vote) Report {
 		rep.Severity = "caution"
 		rep.Headline = fmt.Sprintf("单源轻微命中（1/%d）", checkedCount)
 		rep.Detail = "命中来源：" + strings.Join(flaggedNames, "、") + "。"
-	case checkedCount == 0 || len(unavailable) > 0:
+	case checkedCount == 0 || (len(unavailable) > 0 && !quorumCleanWithSpamhausSkip):
 		rep.Severity = "unconfirmed"
 		rep.Headline = "无法确认 · 黑名单探测未完成"
 		if checkedCount > 0 {
@@ -231,11 +246,19 @@ func Synthesize(ip string, votes []Vote) Report {
 		}
 	case len(hosting) > 0:
 		rep.Severity = "ok"
-		rep.Headline = fmt.Sprintf("权威黑名单全绿（0/%d 命中）· 云/机房段", checkedCount)
+		if quorumCleanWithSpamhausSkip {
+			rep.Headline = fmt.Sprintf("黑名单通过（0/%d 命中）· 云/机房段", checkedCount)
+		} else {
+			rep.Headline = fmt.Sprintf("权威黑名单全绿（0/%d 命中）· 云/机房段", checkedCount)
+		}
 		rep.Detail = fmt.Sprintf("已检 %d 个权威库全部干净（%s）；%s。", checkedCount, strings.Join(checkedNames, " / "), hosting[0].Detail)
 	default:
 		rep.Severity = "ok"
-		rep.Headline = fmt.Sprintf("纯净 · 权威黑名单全绿（0/%d 命中）", checkedCount)
+		if quorumCleanWithSpamhausSkip {
+			rep.Headline = fmt.Sprintf("纯净 · 实测 0/%d 命中（Spamhaus 公共 DNS 限流跳过）", checkedCount)
+		} else {
+			rep.Headline = fmt.Sprintf("纯净 · 权威黑名单全绿（0/%d 命中）", checkedCount)
+		}
 		rep.Detail = fmt.Sprintf("已检 %d 个权威黑名单与 Tor 库均未命中（%s）%s。", checkedCount, strings.Join(checkedNames, " / "), pblNote)
 	}
 	coverage := fmt.Sprintf("已完成 %d/%d 个来源。", checkedCount, checkedCount+len(unavailable))
@@ -280,7 +303,73 @@ func voteForLookup(classify func([]string) Vote, ips []string, err error) Vote {
 	return vote
 }
 
+func lookupIPv4DoH(ctx context.Context, c *http.Client, domain string) ([]string, error) {
+	if c == nil {
+		return nil, errors.New("no HTTP client for DoH")
+	}
+	endpoints := []string{
+		"https://dns.google/resolve?type=A&name=" + url.QueryEscape(domain),
+		"https://cloudflare-dns.com/dns-query?type=A&name=" + url.QueryEscape(domain),
+	}
+	var lastErr error
+	for _, ep := range endpoints {
+		reqCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ep, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := c.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		var payload struct {
+			Status int `json:"Status"`
+			Answer []struct {
+				Type int    `json:"type"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&payload)
+		_ = resp.Body.Close()
+		cancel()
+		if resp.StatusCode != 200 || decErr != nil {
+			lastErr = fmt.Errorf("DoH HTTP %d", resp.StatusCode)
+			continue
+		}
+		if payload.Status == 3 { // NXDOMAIN -> confirmed not listed
+			return nil, nil
+		}
+		if payload.Status == 0 { // NOERROR
+			var ips []string
+			for _, a := range payload.Answer {
+				if a.Type == 1 {
+					if parsed := net.ParseIP(strings.TrimSpace(a.Data)); parsed != nil {
+						if v4 := parsed.To4(); v4 != nil {
+							ips = append(ips, v4.String())
+						}
+					}
+				}
+			}
+			return ips, nil
+		}
+		lastErr = fmt.Errorf("DoH RCODE %d", payload.Status)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("DoH query failed")
+	}
+	return nil, lastErr
+}
+
 func Probe(ctx context.Context, ip string, isHosting bool, asnMeta string) *Report {
+	return ProbeWithClient(ctx, ip, isHosting, asnMeta, nil)
+}
+
+func ProbeWithClient(ctx context.Context, ip string, isHosting bool, asnMeta string, httpClient *http.Client) *Report {
 	rev, ok := ReverseIPv4(ip)
 	if !ok {
 		return nil
@@ -303,7 +392,17 @@ func Probe(ctx context.Context, ip string, isHosting bool, asnMeta string) *Repo
 		go func(idx int, dom string, fn func([]string) Vote) {
 			defer wg.Done()
 			ips, err := lookupIPv4(ctx, dom)
-			votes[idx] = voteForLookup(fn, ips, err)
+			vote := voteForLookup(fn, ips, err)
+			// When local ISP DNS times out or fails (common in China for Tor/DroneBL/UCEPROTECT),
+			// retry over DoH via the active proxy client.
+			if vote.Outcome == "unavailable" && httpClient != nil {
+				if dohIPs, dohErr := lookupIPv4DoH(ctx, httpClient, dom); dohErr == nil {
+					if dohVote := fn(dohIPs); dohVote.Outcome != "unavailable" {
+						vote = dohVote
+					}
+				}
+			}
+			votes[idx] = vote
 		}(q.idx, q.dom, q.fn)
 	}
 	wg.Wait()

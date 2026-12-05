@@ -68,6 +68,7 @@ func TestResolveProbeTargetPriorities(t *testing.T) {
 }
 
 func TestEngineCallAPIInProcessWailsIPC(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
 	e := NewEngine()
 	defer e.Shutdown()
 

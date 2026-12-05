@@ -285,7 +285,12 @@ struct Snapshot: Codable, Sendable {
         if !verdict.actions.isEmpty {
             lines.append("## 建议处理项")
             for action in verdict.actions {
-                let tag = action.severity == .danger ? "[高风险]" : "[注意]"
+                let tag: String
+                switch action.severity {
+                case .danger: tag = "[高风险]"
+                case .unconfirmed: tag = "[无法确认]"
+                default: tag = "[注意]"
+                }
                 lines.append("- \(tag) **\(action.title)**：\(action.guidance)")
             }
             lines.append("")
@@ -352,10 +357,22 @@ enum Diagnostics {
         let (proxy, dns) = await localNetworkTask.value
         let audit = await auditTask
         let apiReading = await apiTask
-        let webReading = await webTask
+        let rawWebReading = await webTask
         let geoReport = await geoTask
         let dualStackReport = await dualStackTask
         let dnsProbeReport = await dnsProbeTask
+        let egressSupported = ClaudeRegions.support(for: geoReport?.primaryCountryCode) == .supported
+        let webReading: Reading = {
+            if egressSupported && apiReading.severity == .ok && rawWebReading.severity == .caution && rawWebReading.value.hasPrefix("HTTP 403") {
+                return Reading(
+                    rawWebReading.value.replacingOccurrences(of: "HTTP 403", with: "HTTP 403 (CF 质询)"),
+                    .response,
+                    severity: .neutral,
+                    detail: "Cloudflare 正常浏览器质询（出口地区合规且 API 可达，正常通过浏览器打开 claude.ai 即可）"
+                )
+            }
+            return rawWebReading
+        }()
         let reputationReport: IPReputationReport? = if online, let ip = geoReport?.primaryIP {
             await IPReputationProber.probe(ip: ip, geo: geoReport)
         } else {
@@ -517,6 +534,10 @@ enum Diagnostics {
     static func buildIPv6Reading(dualStack: DualStackReport?, geo: MultiSourceGeoReport?) -> Reading {
         guard let dualStack else { return .pending }
         guard let ipv6 = dualStack.ipv6 else {
+            if geo?.primaryIP != nil {
+                return Reading("未检测到可用 IPv6", .response, severity: .neutral,
+                               detail: "当前代理路径通常仅启用 IPv4，不存在 IPv6 双栈绕过泄漏")
+            }
             return .unconfirmed(dualStack.ipv6Failure ?? "当前检测路径未返回公网 IPv6 地址")
         }
         let v6Code = dualStack.ipv6Geo?.countryCode
@@ -596,8 +617,8 @@ enum Diagnostics {
 
         if dnsSupport == .unsupported || ecsUnsupported {
             if isProxyOnlyNoTUN {
-                detailParts.append("仅影响未走 HTTP_PROXY 的系统直连流量；Claude Code 经 HTTP CONNECT 由代理远程解析")
-                return Reading("\(resolverIP) · \(dnsRegion)（系统直连 DNS）", .response, severity: .caution,
+                detailParts.append("当前经代理访问 Claude，域名由远端代理节点解析，不受本机直连 DNS 影响（如需接管全系统直连流量可开 TUN）")
+                return Reading("\(resolverIP) · \(dnsRegion)（本机直连 DNS）", .response, severity: .neutral,
                                detail: detailParts.joined(separator: " · "))
             } else {
                 detailParts.append(ecsUnsupported ? "检测到 EDNS Client Subnet 暴露国内网段" : "递归 DNS 位于不支持地区，存在 DNS 泄漏风险")
@@ -881,6 +902,17 @@ enum Diagnostics {
                 title: "时区与出口存在时差（按需处理）",
                 guidance: tz.detail ?? "浏览器访问 claude.ai 时建议保持时区一致；Claude Code CLI 可通过环境变量 TZ 单独对齐而无需改全局系统时区。"
             ))
+        }
+        for id in ReadingID.allCases {
+            let r = snapshot.reading(id)
+            if r.severity == .unconfirmed {
+                actions.append(.init(
+                    id: "unconfirmed-\(id.rawValue)",
+                    severity: .unconfirmed,
+                    title: "\(id.title)（无法确认）",
+                    guidance: r.detail ?? r.value
+                ))
+            }
         }
 
         if !snapshot.online {

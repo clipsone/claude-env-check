@@ -568,17 +568,19 @@ func ProbeClaudeAPI(proxyPort int, proto proxy.UpstreamProtocol) (int, int64, er
 	return resp.StatusCode, max(1, time.Since(t0).Milliseconds()), nil
 }
 
-func ProbeClaudeWeb(proxyPort int, proto proxy.UpstreamProtocol) (int, int64, error) {
+func ProbeClaudeWeb(proxyPort int, proto proxy.UpstreamProtocol) (int, int64, bool, error) {
 	c := proxy.MakeHTTPClient(proxyPort, proto, 7*time.Second)
 	req, _ := http.NewRequest(http.MethodHead, "https://claude.ai/", nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
 	t0 := time.Now()
 	resp, err := c.Do(req)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode, max(1, time.Since(t0).Milliseconds()), nil
+	isCFChallenge := strings.EqualFold(resp.Header.Get("cf-mitigated"), "challenge") ||
+		(resp.StatusCode == 403 && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare"))
+	return resp.StatusCode, max(1, time.Since(t0).Milliseconds()), isCFChallenge, nil
 }
 
 func ProbeDualStack(proxyPort int, proto proxy.UpstreamProtocol) DualStackReport {
@@ -941,7 +943,7 @@ func buildAPIReading(online bool, code int, ms int64, err error) Reading {
 	return reading
 }
 
-func buildWebReading(online bool, code int, ms int64, err error) Reading {
+func buildWebReading(online bool, code int, ms int64, isCFChallenge, egressSupported, apiOK bool, err error) Reading {
 	reading := Reading{ID: "claudeWeb", Title: "Claude Web", Category: "egress"}
 	switch {
 	case !online:
@@ -954,6 +956,10 @@ func buildWebReading(online bool, code int, ms int64, err error) Reading {
 		reading.Value = fmt.Sprintf("HTTP %d · %d ms", code, ms)
 		if code >= 200 && code <= 399 {
 			reading.Severity, reading.Detail = "ok", "claude.ai 网页入口可达"
+		} else if code == 403 && isCFChallenge && egressSupported && apiOK {
+			reading.Value = fmt.Sprintf("HTTP 403 (CF 质询) · %d ms", ms)
+			reading.Severity = "neutral"
+			reading.Detail = "Cloudflare 正常浏览器质询（出口地区合规且 API 可达，正常通过浏览器打开 claude.ai 即可）"
 		} else if code == 403 {
 			reading.Severity, reading.Detail = "caution", "Cloudflare 人机质询或地区拦截（无浏览器指纹的 HEAD 请求触发 403 较常见，需结合出口地区判断）"
 		} else {
@@ -1015,6 +1021,10 @@ func buildIPv6Reading(online bool, ds DualStackReport, geo MultiSourceGeo) Readi
 	}
 	if ds.IPv6 == "" {
 		if ds.IPv6Timeout {
+			if geo.PrimaryIP != "" {
+				r.Value, r.Severity, r.Detail = "未检测到可用 IPv6", "neutral", "IPv6 探测超时（当前代理通常仅支持 IPv4，不存在双栈绕过泄漏）"
+				return r
+			}
 			r.Value, r.Severity, r.Detail = "无法确认", "unconfirmed", "公网 IPv6 探测超时"
 			return r
 		}
@@ -1103,9 +1113,9 @@ func buildDNSReading(online bool, dnsRep DNSProbeReport, geo MultiSourceGeo, use
 	isProxyOnlyNoTUN := usesExplicitProxy && !fakeIPActive
 	if dnsSupport == regions.Unsupported || ecsUnsupported {
 		if isProxyOnlyNoTUN {
-			detailParts = append(detailParts, "仅影响未走代理的系统直连流量；经 HTTP/SOCKS5 代理的 Claude 流量由远端代理节点解析")
-			r.Value = fmt.Sprintf("%s · %s（系统直连 DNS）", dnsRep.RecursiveResolverIP, regions.DisplayName(dnsCC))
-			r.Severity = "caution"
+			detailParts = append(detailParts, "当前经代理访问 Claude，域名由远端代理节点解析，不受本机直连 DNS 影响（如需接管全系统直连流量可开 TUN）")
+			r.Value = fmt.Sprintf("%s · %s（本机直连 DNS）", dnsRep.RecursiveResolverIP, regions.DisplayName(dnsCC))
+			r.Severity = "neutral"
 			r.Detail = strings.Join(detailParts, " · ")
 			return r
 		}
@@ -1234,6 +1244,7 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 	var geo MultiSourceGeo
 	var apiCode, webCode int
 	var apiMs, webMs int64
+	var webCFChallenge bool
 	var apiErr, webErr error
 	var dualStack DualStackReport
 	var dnsRep DNSProbeReport
@@ -1244,7 +1255,7 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 		wg.Add(5)
 		go func() { defer wg.Done(); geo = ProbeMultiSourceGeo(proxyPort, proto) }()
 		go func() { defer wg.Done(); apiCode, apiMs, apiErr = ProbeClaudeAPI(proxyPort, proto) }()
-		go func() { defer wg.Done(); webCode, webMs, webErr = ProbeClaudeWeb(proxyPort, proto) }()
+		go func() { defer wg.Done(); webCode, webMs, webCFChallenge, webErr = ProbeClaudeWeb(proxyPort, proto) }()
 		go func() { defer wg.Done(); dualStack = ProbeDualStack(proxyPort, proto) }()
 		go func() { defer wg.Done(); dnsRep = ProbeDNSLeak(ctx, proxyPort, proto, now) }()
 		wg.Wait()
@@ -1254,7 +1265,8 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 			if geo.ASN > 0 {
 				asnMeta = fmt.Sprintf("AS%d %s", geo.ASN, geo.Org)
 			}
-			rep = reputation.Probe(ctx, geo.PrimaryIP, geo.NetworkKind == "hosting", strings.TrimSpace(asnMeta))
+			dohClient := proxy.MakeHTTPClient(proxyPort, proto, 4*time.Second)
+			rep = reputation.ProbeWithClient(ctx, geo.PrimaryIP, geo.NetworkKind == "hosting", strings.TrimSpace(asnMeta), dohClient)
 		}
 	}
 
@@ -1303,10 +1315,12 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 	}
 
 	// 2. Claude API
-	readings = append(readings, buildAPIReading(online, apiCode, apiMs, apiErr))
+	apiReading := buildAPIReading(online, apiCode, apiMs, apiErr)
+	readings = append(readings, apiReading)
 
 	// 3. Claude Web
-	readings = append(readings, buildWebReading(online, webCode, webMs, webErr))
+	egressSupported := regions.Support(geo.PrimaryCountry) == regions.Supported
+	readings = append(readings, buildWebReading(online, webCode, webMs, webCFChallenge, egressSupported, apiReading.Severity == "ok", webErr))
 
 	// 4. Multi-source Geo Consensus
 	if !online {
@@ -1605,6 +1619,15 @@ func buildVerdict(online bool, routeLabel string, readings []Reading) Verdict {
 		}
 	}
 	for _, r := range readings {
+		if r.Severity == "unconfirmed" {
+			detail := r.Detail
+			if detail == "" {
+				detail = r.Value
+			}
+			v.Actions = append(v.Actions, RecommendedAction{ID: r.ID, Severity: "unconfirmed", Title: r.Title + "（无法确认）", Guidance: detail})
+		}
+	}
+	for _, r := range readings {
 		if r.Severity == "caution" {
 			v.Actions = append(v.Actions, RecommendedAction{ID: r.ID, Severity: "caution", Title: r.Title + "（按需关注）", Guidance: r.Detail})
 		}
@@ -1657,6 +1680,8 @@ func (s Snapshot) MarkdownReport(version string) string {
 			tag := "[注意]"
 			if a.Severity == "danger" {
 				tag = "[高风险]"
+			} else if a.Severity == "unconfirmed" {
+				tag = "[无法确认]"
 			}
 			fmt.Fprintf(&b, "- %s **%s**：%s\n", tag, a.Title, a.Guidance)
 		}
