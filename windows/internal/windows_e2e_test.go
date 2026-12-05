@@ -3,7 +3,6 @@
 package internal_test
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/windows"
+	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/clipsone/claude-env-check/windows/internal/clash"
@@ -166,77 +165,37 @@ func TestWindowsRealAutoStartRegistryE2E(t *testing.T) {
 	}
 }
 
-type pipeHandleRW struct {
-	h windows.Handle
-}
-
-func (p pipeHandleRW) Read(b []byte) (int, error) {
-	var n uint32
-	if err := windows.ReadFile(p.h, b, &n, nil); err != nil {
-		return int(n), err
-	}
-	return int(n), nil
-}
-
-func (p pipeHandleRW) Write(b []byte) (int, error) {
-	var n uint32
-	if err := windows.WriteFile(p.h, b, &n, nil); err != nil {
-		return int(n), err
-	}
-	return int(n), nil
-}
-
 func TestWindowsRealNamedPipeClashControllerE2E(t *testing.T) {
 	requireWinE2E(t)
 
 	pipePath := fmt.Sprintf(`\\.\pipe\claude-env-check-test-%d`, os.Getpid())
-	pipePtr, err := windows.UTF16PtrFromString(pipePath)
+	ln, err := winio.ListenPipe(pipePath, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("winio.ListenPipe failed: %v", err)
 	}
-	h, err := windows.CreateNamedPipe(
-		pipePtr,
-		windows.PIPE_ACCESS_DUPLEX,
-		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
-		windows.PIPE_UNLIMITED_INSTANCES,
-		65536, 65536, 0, nil,
-	)
-	if err != nil {
-		t.Fatalf("CreateNamedPipe failed: %v", err)
-	}
+	defer ln.Close()
 
-	doneCh := make(chan struct{})
-	go func() {
-		defer close(doneCh)
-		defer windows.CloseHandle(h)
-		rw := pipeHandleRW{h: h}
-		for i := 0; i < 5; i++ {
-			if err := windows.ConnectNamedPipe(h, nil); err != nil && err != windows.ERROR_PIPE_CONNECTED {
-				return
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/version":
+				_, _ = io.WriteString(w, `{"version":"v1.18.0-meta"}`)
+			case "/configs":
+				_, _ = io.WriteString(w, `{"mode":"rule","mixed-port":7897,"tun":{"enable":true}}`)
+			case "/proxies":
+				_, _ = io.WriteString(w, `{"proxies":{"Claude-Pin":{"type":"Selector","now":"US-01"},"US-01":{"type":"Shadowsocks"}}}`)
+			case "/rules":
+				_, _ = io.WriteString(w, `{"rules":[{"type":"DOMAIN-SUFFIX","payload":"anthropic.com","proxy":"Claude-Pin"}]}`)
+			case "/connections":
+				_, _ = io.WriteString(w, `{"connections":[{"id":"c1","upload":10,"download":20,"rule":"DOMAIN-SUFFIX","rulePayload":"anthropic.com","chains":["US-01","Claude-Pin"],"metadata":{"network":"tcp","host":"api.anthropic.com","destinationPort":"443"}}]}`)
+			default:
+				_, _ = io.WriteString(w, `{}`)
 			}
-			req, err := http.ReadRequest(bufio.NewReader(rw))
-			if err == nil {
-				var payload string
-				switch req.URL.Path {
-				case "/version":
-					payload = `{"version":"v1.18.0-meta"}`
-				case "/configs":
-					payload = `{"mode":"rule","mixed-port":7897,"tun":{"enable":true}}`
-				case "/proxies":
-					payload = `{"proxies":{"Claude-Pin":{"type":"Selector","now":"US-01"},"US-01":{"type":"Shadowsocks"}}}`
-				case "/rules":
-					payload = `{"rules":[{"type":"DOMAIN-SUFFIX","payload":"anthropic.com","proxy":"Claude-Pin"}]}`
-				case "/connections":
-					payload = `{"connections":[{"id":"c1","upload":10,"download":20,"rule":"DOMAIN-SUFFIX","rulePayload":"anthropic.com","chains":["US-01","Claude-Pin"],"metadata":{"network":"tcp","host":"api.anthropic.com","destinationPort":"443"}}]}`
-				default:
-					payload = `{}`
-				}
-				fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(payload), payload)
-			}
-			_ = windows.FlushFileBuffers(h)
-			_ = windows.DisconnectNamedPipe(h)
-		}
-	}()
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
 
 	snap, err := clash.FetchSnapshot(clash.ControllerEndpoint{
 		ClientName: "Clash Verge Rev",
@@ -245,10 +204,6 @@ func TestWindowsRealNamedPipeClashControllerE2E(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("FetchSnapshot over real Windows Named Pipe failed: %v", err)
-	}
-	select {
-	case <-doneCh:
-	case <-time.After(3 * time.Second):
 	}
 	t.Logf("Named Pipe Clash Snapshot: kernel=%s mode=%s tun=%v leaf=%s conns=%d",
 		snap.KernelVersion, snap.Mode, snap.TunEnabled, snap.LeafNode, len(snap.ClaudeConnections))
