@@ -27,7 +27,7 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
-const AppVersion = "1.3.2"
+const AppVersion = "1.3.3"
 
 //go:embed assets
 var Assets embed.FS
