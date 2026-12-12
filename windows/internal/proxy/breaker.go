@@ -225,6 +225,7 @@ func (p *tunnelPair) close() {
 
 type CircuitBreaker struct {
 	mu                sync.Mutex
+	wg                sync.WaitGroup
 	listener          net.Listener
 	clientListeners   map[GuardClient]net.Listener
 	verifiedClients   map[GuardClient]bool
@@ -370,6 +371,7 @@ func (b *CircuitBreaker) Start(preferredPort, upstreamPort int, proto UpstreamPr
 	b.gate = initial
 	b.mu.Unlock()
 
+	b.wg.Add(1 + len(clientListeners))
 	go b.acceptLoop(ln)
 	for _, endpoint := range clientListeners {
 		go b.acceptLoop(endpoint)
@@ -397,6 +399,7 @@ func (b *CircuitBreaker) Stop() {
 	for _, p := range toKill {
 		p.close()
 	}
+	b.wg.Wait()
 }
 
 func (b *CircuitBreaker) detachTunnelsLocked() []*tunnelPair {
@@ -410,12 +413,17 @@ func (b *CircuitBreaker) detachTunnelsLocked() []*tunnelPair {
 }
 
 func (b *CircuitBreaker) acceptLoop(ln net.Listener) {
+	defer b.wg.Done()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go b.handleClient(conn, ln)
+		b.wg.Add(1)
+		go func(c net.Conn) {
+			defer b.wg.Done()
+			b.handleClient(c, ln)
+		}(conn)
 	}
 }
 
