@@ -159,6 +159,27 @@ private final class CheckModel: ObservableObject {
         await refreshHistory()
     }
 
+    func refreshDesktopReading() {
+        guard !scanning, let existing = current else { return }
+        let desktop = ClaudeCodeAudit.inspectDesktop()
+        let updated = Diagnostics.buildDesktopReading(
+            found: desktop.found,
+            version: desktop.version,
+            running: desktop.running
+        )
+        guard existing.readings[.desktop] != updated else { return }
+        var readings = existing.readings
+        readings[.desktop] = updated
+        current = Snapshot(
+            capturedAt: existing.capturedAt,
+            online: existing.online,
+            probeRouteDescription: existing.probeRouteDescription,
+            observedExitCountry: existing.observedExitCountry,
+            observedExitTimeZone: existing.observedExitTimeZone,
+            readings: readings
+        )
+    }
+
     func refreshHistory() async {
         historySummary = await ExitHistoryStore.shared.summary()
     }
@@ -481,6 +502,10 @@ private struct CheckView: View {
         .confirmationDialog("清空 48 小时连接审计日志？", isPresented: $model.confirmClearAudit, titleVisibility: .visible) {
             Button("清空日志", role: .destructive) { Task { await guardEngine.clearAuditLog() } }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshDesktopReading()
+            Task { await workbench.refreshAll() }
+        }
     }
 
     private var header: some View {
@@ -523,14 +548,20 @@ private struct CheckView: View {
                     .help("复制脱敏 Markdown 体检报告到剪贴板")
 
                     Button {
-                        Task { await model.scan(online: false) }
+                        Task {
+                            await model.scan(online: false)
+                            await workbench.refreshAll()
+                        }
                     } label: {
                         Label("本机检测", systemImage: "arrow.clockwise")
                     }
                     .keyboardShortcut("r", modifiers: [.command])
 
                     Button {
-                        Task { await model.scan(online: true) }
+                        Task {
+                            await model.scan(online: true)
+                            await workbench.refreshAll()
+                        }
                     } label: {
                         Label("联网检测", systemImage: "globe")
                     }

@@ -724,14 +724,18 @@ enum Diagnostics {
                        detail: issues.joined(separator: "；"))
     }
 
-    private static func buildDesktopReading(audit: ClaudeCodeAuditReport) -> Reading {
-        guard audit.desktopFound else {
+    static func buildDesktopReading(found: Bool, version: String?, running: Bool) -> Reading {
+        guard found else {
             return Reading("未安装", .recorded, severity: .neutral, detail: "macOS 应用登记中未找到 com.anthropic.claudefordesktop")
         }
-        let ver = audit.desktopVersion ?? "版本未知"
-        let runState = audit.desktopRunning ? "运行中" : "未运行"
+        let ver = version ?? "版本未知"
+        let runState = running ? "运行中" : "未运行"
         return Reading("已安装 · \(ver)（\(runState)）", .recorded, severity: .neutral,
-                       detail: audit.desktopRunning ? "注意：Claude Desktop 不读取 ~/.claude/settings.json，依赖系统代理或 TUN" : "macOS 应用登记信息")
+                       detail: running ? "注意：Claude Desktop 不读取 ~/.claude/settings.json，依赖系统代理或 TUN" : "macOS 应用登记信息")
+    }
+
+    private static func buildDesktopReading(audit: ClaudeCodeAuditReport) -> Reading {
+        buildDesktopReading(found: audit.desktopFound, version: audit.desktopVersion, running: audit.desktopRunning)
     }
 
     static func buildTimeZoneReading(

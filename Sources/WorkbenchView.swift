@@ -367,6 +367,9 @@ struct WorkbenchView: View {
                 workbench.trashSelectedBrowserProfile()
             }
         }
+        .task {
+            await workbench.refreshAll()
+        }
     }
 
     // MARK: - 1. Isolated Browser Workbench

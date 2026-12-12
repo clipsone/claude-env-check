@@ -253,6 +253,8 @@ struct RunAllTests {
         testUnconfirmedProbes()
         await testTripDuringAdmission()
         await testManagedClientRoutes(tmpRoot: tmpRoot)
+        await testFreshBundleVersionAfterInPlaceUpdate(tmpRoot: tmpRoot)
+        testClaudeCLIPathPriority(tmpRoot: tmpRoot)
 
         print("PASS: All \(passedCount) assertions succeeded across Phases 1–4 + v1.2.0!")
 
@@ -886,6 +888,139 @@ struct RunAllTests {
         } else {
             check(false, "Expected unavailable login item state in CLI test runner")
         }
+    }
+
+    @MainActor
+    static func testFreshBundleVersionAfterInPlaceUpdate(tmpRoot: URL) async {
+        let fm = FileManager.default
+        let updateRoot = tmpRoot.appendingPathComponent("desktop-update-test", isDirectory: true)
+        let appURL = updateRoot.appendingPathComponent("Claude.app", isDirectory: true)
+        let fakeHome = updateRoot.appendingPathComponent("home", isDirectory: true)
+        try! fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        func createFakeApp(at url: URL, version: String, executableName: String) {
+            let contents = url.appendingPathComponent("Contents", isDirectory: true)
+            let macos = contents.appendingPathComponent("MacOS", isDirectory: true)
+            try! fm.createDirectory(at: macos, withIntermediateDirectories: true)
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict>
+                <key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop</string>
+                <key>CFBundleShortVersionString</key><string>\(version)</string>
+                <key>CFBundleVersion</key><string>\(version)</string>
+                <key>CFBundleExecutable</key><string>\(executableName)</string>
+            </dict></plist>
+            """
+            try! Data(plist.utf8).write(to: contents.appendingPathComponent("Info.plist"))
+            let execURL = macos.appendingPathComponent(executableName)
+            try! Data("#!/bin/sh\nexit 0\n".utf8).write(to: execURL)
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+        }
+
+        // 1. Prime Foundation's Bundle(url:) cache AND perform initial scan on v18.35363.2
+        createFakeApp(at: appURL, version: "18.35363.2", executableName: "Claude")
+        _ = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+        let beforeInv = await ClaudeDesktopManager.inspect(home: fakeHome, appURLOverride: appURL)
+        let beforeAudit = ClaudeCodeAudit.inspectDesktop(appURLOverride: appURL)
+        check(beforeInv.installed && beforeInv.version == "18.35363.2", "Initial Desktop inventory must read 18.35363.2")
+        check(beforeAudit.found && beforeAudit.version == "18.35363.2", "Initial Desktop audit must read 18.35363.2")
+
+        // 2. Simulate Squirrel/ShipIt replacing Claude.app at the exact same URL while the app stays running
+        let stagingURL = updateRoot.appendingPathComponent("Staging.app", isDirectory: true)
+        let backupURL = updateRoot.appendingPathComponent("Backup.app", isDirectory: true)
+        createFakeApp(at: stagingURL, version: "19.9903.1", executableName: "Claude")
+        try! fm.moveItem(at: appURL, to: backupURL)
+        try! fm.moveItem(at: stagingURL, to: appURL)
+
+        let afterInv = await ClaudeDesktopManager.inspect(home: fakeHome, appURLOverride: appURL)
+        let afterAudit = ClaudeCodeAudit.inspectDesktop(appURLOverride: appURL)
+        check(afterInv.version == "19.9903.1", "Desktop inventory must read updated version 19.9903.1 without stale Bundle cache (got \(afterInv.version ?? "nil"))")
+        check(afterAudit.version == "19.9903.1", "Desktop audit must read updated version 19.9903.1 without stale Bundle cache (got \(afterAudit.version ?? "nil"))")
+
+        // 3. Bundle selection prefers ~/Applications over Trash / arbitrary copies and ignores mismatched bundle IDs
+        let userAppsApp = fakeHome.appendingPathComponent("Applications/Claude.app", isDirectory: true)
+        let trashApp = fakeHome.appendingPathComponent(".Trash/Claude.app", isDirectory: true)
+        let otherCopy = updateRoot.appendingPathComponent("Downloads/Claude.app", isDirectory: true)
+        createFakeApp(at: userAppsApp, version: "19.9903.1", executableName: "Claude")
+        createFakeApp(at: trashApp, version: "99.0.0", executableName: "Claude")
+        createFakeApp(at: otherCopy, version: "6.28899.6", executableName: "Claude")
+        let selected = AppBundleMetadata.selectPreferredBundle(
+            bundleIdentifier: ClaudeDesktopManager.bundleIdentifier,
+            candidateURLs: [trashApp, otherCopy, userAppsApp],
+            home: fakeHome
+        )
+        check(selected?.appURL.standardizedFileURL == userAppsApp.standardizedFileURL && selected?.version == "19.9903.1",
+              "Bundle selection must prefer ~/Applications over Trash and loose copies")
+        let trashOnly = AppBundleMetadata.selectPreferredBundle(
+            bundleIdentifier: ClaudeDesktopManager.bundleIdentifier,
+            candidateURLs: [trashApp],
+            home: fakeHome
+        )
+        check(trashOnly == nil, "Bundle selection must ignore apps inside .Trash")
+    }
+
+    static func testClaudeCLIPathPriority(tmpRoot: URL) {
+        let fm = FileManager.default
+        let root = tmpRoot.appendingPathComponent("cli-priority-test", isDirectory: true)
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let fakeBrew = root.appendingPathComponent("homebrew/bin/claude")
+        let fakeLocal = fakeHome.appendingPathComponent(".local/bin/claude")
+        let fakeCustomBin = root.appendingPathComponent("custom/bin")
+        let fakeCustom = fakeCustomBin.appendingPathComponent("claude")
+        let fakeNvmOld = fakeHome.appendingPathComponent(".nvm/versions/node/v9.9.0/bin/claude")
+        let fakeNvmNew = fakeHome.appendingPathComponent(".nvm/versions/node/v24.19.0/bin/claude")
+
+        func writeStubCLI(at url: URL, version: String) {
+            try! fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! Data("#!/bin/sh\necho '\(version) (Claude Code)'\n".utf8).write(to: url)
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        writeStubCLI(at: fakeBrew, version: "2.1.100")
+        writeStubCLI(at: fakeLocal, version: "2.1.345")
+        writeStubCLI(at: fakeCustom, version: "2.1.999")
+        writeStubCLI(at: fakeNvmOld, version: "2.1.111")
+        writeStubCLI(at: fakeNvmNew, version: "2.1.222")
+
+        // 1. Minimal GUI PATH: user-local ~/.local/bin/claude must beat older system/Homebrew copy
+        let guiResult = ClaudeCodeAudit.locateClaudeCLI(
+            home: fakeHome,
+            env: ["PATH": "/usr/bin:/bin"],
+            systemFallbackPaths: [fakeBrew.path]
+        )
+        check(guiResult.path == fakeLocal.standardizedFileURL.path && guiResult.version == "2.1.345 (Claude Code)",
+              "User-local ~/.local/bin/claude must beat system fallback (got \(guiResult.path ?? "nil") / \(guiResult.version ?? "nil"))")
+
+        // 2. Explicit PATH order takes top priority
+        let pathResult = ClaudeCodeAudit.locateClaudeCLI(
+            home: fakeHome,
+            env: ["PATH": "\(fakeCustomBin.path):/usr/bin:/bin"],
+            systemFallbackPaths: [fakeBrew.path]
+        )
+        check(pathResult.path == fakeCustom.standardizedFileURL.path && pathResult.version == "2.1.999 (Claude Code)",
+              "Explicit PATH entry must win over fallback paths (got \(pathResult.path ?? "nil"))")
+
+        // 3. When only NVM versions exist, numeric SemVer selects v24.19.0 over v9.9.0
+        try! fm.removeItem(at: fakeLocal)
+        let nvmResult = ClaudeCodeAudit.locateClaudeCLI(
+            home: fakeHome,
+            env: ["PATH": "/usr/bin:/bin"],
+            systemFallbackPaths: [fakeBrew.path]
+        )
+        check(nvmResult.path == fakeNvmNew.standardizedFileURL.path && nvmResult.version == "2.1.222 (Claude Code)",
+              "NVM discovery must pick v24.19.0 over v9.9.0 numerically (got \(nvmResult.path ?? "nil"))")
+
+        // 4. Directories named "claude" must not be mistaken for executables
+        let dirTrap = root.appendingPathComponent("trap/claude", isDirectory: true)
+        try! fm.createDirectory(at: dirTrap, withIntermediateDirectories: true)
+        let dirResult = ClaudeCodeAudit.locateClaudeCLI(
+            home: root.appendingPathComponent("empty-home", isDirectory: true),
+            env: ["PATH": dirTrap.deletingLastPathComponent().path],
+            systemFallbackPaths: [fakeBrew.path]
+        )
+        check(dirResult.path == fakeBrew.standardizedFileURL.path,
+              "Directory named claude must be skipped in favor of real executable")
     }
 
     // MARK: - Optional Live Smoke Checks (--live)

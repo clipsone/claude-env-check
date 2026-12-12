@@ -27,7 +27,7 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
-const AppVersion = "1.3.1"
+const AppVersion = "1.3.2"
 
 //go:embed assets
 var Assets embed.FS
@@ -396,8 +396,10 @@ func (e *Engine) ScanWithOptions(online bool, routeMode string, manualPort int) 
 	}
 
 	snap := diagnostics.Capture(context.Background(), online, target.Port, target.Proto, target.Label, e.history, e.home)
+	desktopExe := workbench.DiscoverClaudeDesktopExe()
 	e.mu.Lock()
 	e.snapshot = snap
+	e.desktopExe = desktopExe
 	e.mu.Unlock()
 }
 
@@ -423,12 +425,8 @@ func (e *Engine) RefreshSymbiosis() {
 	e.clashSnap = snap
 	e.clashEP = activeEP
 	e.scriptTargets = targets
-	if len(browsers) > 0 {
-		e.browsers = browsers
-	}
-	if desktopExe != "" {
-		e.desktopExe = desktopExe
-	}
+	e.browsers = browsers
+	e.desktopExe = desktopExe
 	if len(clients) > 0 {
 		e.guard.DetectedPort = clients[0].Port
 	} else if snap != nil && snap.MixedPort > 0 {
@@ -938,7 +936,11 @@ func (e *Engine) handleWorkbenchDesktop(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	e.guardLifecycle.Lock()
 	defer e.guardLifecycle.Unlock()
+	freshExe := workbench.DiscoverClaudeDesktopExe()
 	e.mu.Lock()
+	if freshExe != "" {
+		e.desktopExe = freshExe
+	}
 	exe := e.desktopExe
 	port, guarded, routeErr := e.workbenchPortLocked(proxy.ClientDesktop)
 	cc := e.guard.LastVerifiedCountry

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/clipsone/claude-env-check/windows/internal/regions"
@@ -157,18 +158,27 @@ func LaunchBrowser(spec LaunchSpec) (*exec.Cmd, error) {
 }
 
 func DiscoverClaudeDesktopExe() string {
-	localApp := os.Getenv("LOCALAPPDATA")
-	pf := os.Getenv("ProgramFiles")
-	candidates := []string{
-		filepath.Join(localApp, "AnthropicClaude", "claude.exe"),
-		filepath.Join(localApp, "Programs", "claude-desktop", "Claude.exe"),
-		filepath.Join(localApp, "Programs", "Claude", "Claude.exe"),
-		filepath.Join(pf, "Claude", "Claude.exe"),
-		filepath.Join(localApp, "Microsoft", "WindowsApps", "claude.exe"),
+	return DiscoverClaudeDesktopExeIn(os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"))
+}
+
+func DiscoverClaudeDesktopExeIn(localApp, pf string) string {
+	var candidates []string
+	if localApp != "" {
+		candidates = append(candidates,
+			filepath.Join(localApp, "AnthropicClaude", "claude.exe"),
+			filepath.Join(localApp, "Programs", "claude-desktop", "Claude.exe"),
+			filepath.Join(localApp, "Programs", "Claude", "Claude.exe"),
+		)
+	}
+	if pf != "" {
+		candidates = append(candidates, filepath.Join(pf, "Claude", "Claude.exe"))
 	}
 	if localApp != "" {
+		candidates = append(candidates, filepath.Join(localApp, "Microsoft", "WindowsApps", "claude.exe"))
 		if matches, err := filepath.Glob(filepath.Join(localApp, "AnthropicClaude", "app-*", "claude.exe")); err == nil && len(matches) > 0 {
-			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+			sort.Slice(matches, func(i, j int) bool {
+				return compareAppExeVersionDesc(matches[i], matches[j])
+			})
 			candidates = append(candidates, matches...)
 		}
 	}
@@ -181,6 +191,44 @@ func DiscoverClaudeDesktopExe() string {
 		}
 	}
 	return ""
+}
+
+func compareAppExeVersionDesc(pathA, pathB string) bool {
+	verA := parseAppDirVersion(filepath.Base(filepath.Dir(pathA)))
+	verB := parseAppDirVersion(filepath.Base(filepath.Dir(pathB)))
+	n := len(verA)
+	if len(verB) > n {
+		n = len(verB)
+	}
+	for i := 0; i < n; i++ {
+		var a, b int
+		if i < len(verA) {
+			a = verA[i]
+		}
+		if i < len(verB) {
+			b = verB[i]
+		}
+		if a != b {
+			return a > b
+		}
+	}
+	return pathA > pathB
+}
+
+func parseAppDirVersion(dirName string) []int {
+	raw := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(dirName), "app-"), "v")
+	if dash := strings.IndexByte(raw, '-'); dash >= 0 {
+		raw = raw[:dash]
+	}
+	var out []int
+	for _, part := range strings.Split(raw, ".") {
+		if v, err := strconv.Atoi(part); err == nil && v >= 0 {
+			out = append(out, v)
+		} else {
+			break
+		}
+	}
+	return out
 }
 
 func IsClaudeDesktopRunning() bool {

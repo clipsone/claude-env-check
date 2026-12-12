@@ -49,28 +49,27 @@ enum IsolatedBrowserLauncher {
 
     @MainActor
     static func discoverBrowsers() -> [DiscoveredBrowser] {
-        let fm = FileManager.default
+        let home = FileManager.default.homeDirectoryForCurrentUser
         var found: [DiscoveredBrowser] = []
 
         for item in supportedBrowsers {
-            let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.bundleID)
-                ?? (fm.fileExists(atPath: item.fallbackApp) ? URL(fileURLWithPath: item.fallbackApp) : nil)
-            guard let appURL,
-                  let bundle = Bundle(url: appURL),
-                  let execName = bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
-                  !execName.isEmpty else {
+            let appName = URL(fileURLWithPath: item.fallbackApp).lastPathComponent
+            let userFallback = home.appendingPathComponent("Applications/\(appName)").path
+            guard let info = AppBundleMetadata.locateApplication(
+                bundleIdentifier: item.bundleID,
+                fallbackPaths: [item.fallbackApp, userFallback],
+                home: home
+            ),
+            let execPath = info.executablePath else {
                 continue
             }
-            let execURL = appURL.appendingPathComponent("Contents/MacOS/\(execName)")
-            guard fm.isExecutableFile(atPath: execURL.path) else { continue }
-            let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             found.append(DiscoveredBrowser(
                 id: item.id,
                 name: item.name,
                 bundleID: item.bundleID,
-                appPath: appURL.path,
-                executablePath: execURL.path,
-                version: version?.isEmpty == false ? version : nil
+                appPath: info.appURL.path,
+                executablePath: execPath,
+                version: info.version
             ))
         }
         return found

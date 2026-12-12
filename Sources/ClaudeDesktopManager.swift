@@ -99,8 +99,143 @@ enum PathSafety {
     }
 }
 
+struct AppBundleInfo: Equatable, Sendable {
+    let appURL: URL
+    let bundleIdentifier: String?
+    let version: String?
+    let executableName: String?
+    let executablePath: String?
+}
+
+enum AppBundleMetadata {
+    /// Reads `Contents/Info.plist` directly from disk, bypassing `Foundation.Bundle(url:)` / `CFBundle`'s
+    /// process-wide in-memory cache that stays stuck on old versions after in-place Squirrel/Sparkle updates.
+    static func readInfo(at appURL: URL) -> AppBundleInfo? {
+        let standardized = appURL.standardizedFileURL
+        let plistURL = standardized.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL, options: [.uncached]),
+              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
+            return nil
+        }
+
+        let bundleID = (dict["CFBundleIdentifier"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortVersion = (dict["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let buildVersion = (dict["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version: String? = if let shortVersion, !shortVersion.isEmpty {
+            shortVersion
+        } else if let buildVersion, !buildVersion.isEmpty {
+            buildVersion
+        } else {
+            nil
+        }
+
+        let execName = (dict["CFBundleExecutable"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let execPath: String? = {
+            guard let execName, !execName.isEmpty else { return nil }
+            let path = standardized.appendingPathComponent("Contents/MacOS/\(execName)").path
+            return FileManager.default.isExecutableFile(atPath: path) ? path : nil
+        }()
+
+        return AppBundleInfo(
+            appURL: standardized,
+            bundleIdentifier: bundleID?.isEmpty == false ? bundleID : nil,
+            version: version,
+            executableName: execName?.isEmpty == false ? execName : nil,
+            executablePath: execPath
+        )
+    }
+
+    /// Chooses the best installed bundle matching `bundleIdentifier` using fresh on-disk `Info.plist` reads.
+    /// Prefers `/Applications` and `~/Applications` over mounted `/Volumes` DMGs, and ignores Trash.
+    static func selectPreferredBundle(
+        bundleIdentifier: String,
+        candidateURLs: [URL],
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AppBundleInfo? {
+        let normalizedHome = home.standardizedFileURL.path
+        let userAppsPrefix = normalizedHome.hasSuffix("/")
+            ? "\(normalizedHome)Applications/"
+            : "\(normalizedHome)/Applications/"
+        var seen: Set<String> = []
+        var valid: [(tier: Int, order: Int, info: AppBundleInfo)] = []
+
+        for (index, rawURL) in candidateURLs.enumerated() {
+            let url = rawURL.standardizedFileURL
+            let path = url.path
+            guard seen.insert(path).inserted else { continue }
+            if path.contains("/.Trash/") || path.hasSuffix("/.Trash") { continue }
+            guard let info = readInfo(at: url),
+                  let foundID = info.bundleIdentifier,
+                  foundID.caseInsensitiveCompare(bundleIdentifier) == .orderedSame else {
+                continue
+            }
+            let tier: Int
+            if path.hasPrefix("/Applications/") {
+                tier = 0
+            } else if path.hasPrefix(userAppsPrefix) {
+                tier = 1
+            } else if path.hasPrefix("/Volumes/") {
+                tier = 3
+            } else {
+                tier = 2
+            }
+            valid.append((tier: tier, order: index, info: info))
+        }
+
+        return valid.min { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+            return lhs.order < rhs.order
+        }?.info
+    }
+
+    @MainActor
+    static func locateApplication(
+        bundleIdentifier: String,
+        fallbackPaths: [String] = [],
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AppBundleInfo? {
+        var candidates: [URL] = fallbackPaths.map { URL(fileURLWithPath: $0) }
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier) {
+            if let url = app.bundleURL {
+                candidates.append(url)
+            }
+        }
+        candidates.append(contentsOf: NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleIdentifier))
+        if let primary = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
+            candidates.append(primary)
+        }
+        return selectPreferredBundle(bundleIdentifier: bundleIdentifier, candidateURLs: candidates, home: home)
+    }
+}
+
 enum ClaudeDesktopManager {
     static let bundleIdentifier = "com.anthropic.claudefordesktop"
+
+    static func defaultAppPaths(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+        [
+            "/Applications/Claude.app",
+            home.appendingPathComponent("Applications/Claude.app").path,
+        ]
+    }
+
+    @MainActor
+    static func locateInstalledApp(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        appURLOverride: URL? = nil
+    ) -> AppBundleInfo? {
+        if let appURLOverride {
+            return AppBundleMetadata.readInfo(at: appURLOverride)
+        }
+        return AppBundleMetadata.locateApplication(
+            bundleIdentifier: bundleIdentifier,
+            fallbackPaths: defaultAppPaths(home: home),
+            home: home
+        )
+    }
 
     private static let itemSpecs: [(id: String, title: String, rel: String, category: ClaudeDesktopItem.Category)] = [
         ("app-support", "主数据与账号状态", "Library/Application Support/Claude", .appDataAndPrefs),
@@ -119,17 +254,12 @@ enum ClaudeDesktopManager {
     }
 
     @MainActor
-    static func inspect(home: URL = FileManager.default.homeDirectoryForCurrentUser) async -> ClaudeDesktopInventory {
+    static func inspect(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        appURLOverride: URL? = nil
+    ) async -> ClaudeDesktopInventory {
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty
-        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
-        let bundle = appURL.flatMap { Bundle(url: $0) }
-        let version = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let execName = bundle?.object(forInfoDictionaryKey: "CFBundleExecutable") as? String
-        let execPath = appURL.flatMap { url -> String? in
-            guard let execName, !execName.isEmpty else { return nil }
-            let path = url.appendingPathComponent("Contents/MacOS/\(execName)").path
-            return FileManager.default.isExecutableFile(atPath: path) ? path : nil
-        }
+        let appInfo = locateInstalledApp(home: home, appURLOverride: appURLOverride)
 
         return await Task.detached(priority: .userInitiated) {
             let items: [ClaudeDesktopItem] = itemSpecs.map { spec in
@@ -149,10 +279,10 @@ enum ClaudeDesktopManager {
             }
             let isolatedBytes = PathSafety.directoryByteSize(at: isolatedDesktopProfileURL())
             return ClaudeDesktopInventory(
-                installed: appURL != nil,
-                appPath: appURL?.path,
-                executablePath: execPath,
-                version: version?.isEmpty == false ? version : nil,
+                installed: appInfo != nil,
+                appPath: appInfo?.appURL.path,
+                executablePath: appInfo?.executablePath,
+                version: appInfo?.version,
                 running: running,
                 items: items,
                 isolatedProfileBytes: isolatedBytes

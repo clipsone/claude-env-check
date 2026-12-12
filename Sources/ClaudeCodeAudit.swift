@@ -77,46 +77,116 @@ enum ClaudeCodeAudit {
     }
 
     @MainActor
-    private static func inspectDesktop() -> (found: Bool, version: String?, running: Bool) {
-        let bundleID = "com.anthropic.claudefordesktop"
+    static func inspectDesktop(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        appURLOverride: URL? = nil
+    ) -> (found: Bool, version: String?, running: Bool) {
+        let bundleID = ClaudeDesktopManager.bundleIdentifier
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+        guard let info = ClaudeDesktopManager.locateInstalledApp(home: home, appURLOverride: appURLOverride) else {
             return (false, nil, running)
         }
-        let version = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return (true, version?.isEmpty == false ? version : nil, running)
+        return (true, info.version, running)
     }
 
-    private static func locateClaudeCLI(home: URL, env: [String: String]) -> (path: String?, version: String?) {
-        var candidates: [String] = [
-            "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude",
-            home.appendingPathComponent(".local/bin/claude").path,
-            home.appendingPathComponent(".npm-global/bin/claude").path,
-            home.appendingPathComponent(".volta/bin/claude").path,
-            home.appendingPathComponent(".bun/bin/claude").path,
-        ]
-        if let pathEnv = env["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("claude").path
-                if !candidates.contains(candidate) {
-                    candidates.append(candidate)
-                }
+    static func locateClaudeCLI(
+        home: URL,
+        env: [String: String],
+        systemFallbackPaths: [String] = ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+    ) -> (path: String?, version: String?) {
+        var candidates: [String] = []
+        var seen: Set<String> = []
+        func addCandidate(_ rawPath: String) {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let standardized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+            if seen.insert(standardized).inserted {
+                candidates.append(standardized)
             }
         }
+
+        // 1. Respect explicit PATH order first.
+        if let pathEnv = env["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let dirStr = String(dir).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dirStr.isEmpty else { continue }
+                addCandidate(URL(fileURLWithPath: dirStr).appendingPathComponent("claude").path)
+            }
+        }
+
+        // 2. User-local installs ahead of system/Homebrew paths (GUI .app doesn't inherit shell RC PATH).
+        let userLocalRelative = [
+            ".local/bin/claude",
+            ".claude/local/claude",
+            ".npm-global/bin/claude",
+            ".volta/bin/claude",
+            ".bun/bin/claude",
+            "Library/pnpm/claude",
+        ]
+        for rel in userLocalRelative {
+            addCandidate(home.appendingPathComponent(rel).path)
+        }
+        let nvmRoot = home.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: nvmRoot.path) {
+            let sorted = entries.sorted { compareNumericVersion($0, $1) == .orderedDescending }
+            for verDir in sorted {
+                addCandidate(nvmRoot.appendingPathComponent(verDir).appendingPathComponent("bin/claude").path)
+            }
+        }
+
+        // 3. System / Homebrew fallbacks last so newer user-local installs aren't shadowed.
+        for sysPath in systemFallbackPaths {
+            addCandidate(sysPath)
+        }
+
         let fm = FileManager.default
-        guard let executable = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+        guard let executable = candidates.first(where: { path in
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &isDir)
+                && !isDir.boolValue
+                && fm.isExecutableFile(atPath: path)
+        }) else {
             return (nil, nil)
         }
-        let version = readCLIVersion(executable)
+        let version = readCLIVersion(executable, env: env)
         return (executable, version)
     }
 
-    private static func readCLIVersion(_ path: String) -> String? {
+    private static func compareNumericVersion(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func parts(_ raw: String) -> [Int] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let noPrefix = (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) ? String(trimmed.dropFirst()) : trimmed
+            let core = noPrefix.split(separator: "-", maxSplits: 1).first.map(String.init) ?? noPrefix
+            return core.split(separator: ".").compactMap { Int($0) }
+        }
+        let a = parts(lhs)
+        let b = parts(rhs)
+        let count = max(a.count, b.count)
+        for idx in 0..<count {
+            let va = idx < a.count ? a[idx] : 0
+            let vb = idx < b.count ? b[idx] : 0
+            if va != vb {
+                return va < vb ? .orderedAscending : .orderedDescending
+            }
+        }
+        return lhs.compare(rhs)
+    }
+
+    private static func readCLIVersion(_ path: String, env: [String: String]) -> String? {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["--version"]
+        var childEnv = env
+        let execDir = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        var pathParts: [String] = []
+        for entry in [execDir] + (env["PATH"]?.split(separator: ":").map(String.init) ?? []) + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            if !entry.isEmpty && !pathParts.contains(entry) {
+                pathParts.append(entry)
+            }
+        }
+        childEnv["PATH"] = pathParts.joined(separator: ":")
+        process.environment = childEnv
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
 
