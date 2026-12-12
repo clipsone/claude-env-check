@@ -180,6 +180,20 @@ let state = {};
 let routeMode = "auto";
 let isScanning = false;
 let toastTimer = null;
+let userPortDraft = null;
+let userLocaleDraft = null;
+let userStrictDraft = null;
+let userBrowserDraft = null;
+let userURLDraft = null;
+
+function isWailsHost() {
+  return !!(
+    window.WailsInvoke ||
+    window.runtime ||
+    location.hostname === "wails.localhost" ||
+    location.protocol === "wails:"
+  );
+}
 
 function isDesktopApp() {
   return !!(window.go && window.go.main && window.go.main.DesktopApp && typeof window.go.main.DesktopApp.CallAPI === "function");
@@ -196,9 +210,12 @@ function showToast(msg, isError = false) {
 }
 
 async function api(path, method = "GET", body = null) {
-  if (isDesktopApp()) {
+  if (isDesktopApp() || (isWailsHost() && await waitForDesktopBridge(4000))) {
     const raw = await window.go.main.DesktopApp.CallAPI(method, path, body !== null ? JSON.stringify(body) : "");
     return raw ? JSON.parse(raw) : {};
+  }
+  if (isWailsHost()) {
+    throw new Error("Wails 桌面桥接尚未就绪（window.go.main.DesktopApp.CallAPI 不可用）");
   }
   const opts = { method, headers: { "X-Guard-Token": TOKEN } };
   if (body !== null) {
@@ -220,6 +237,9 @@ function switchTab(name) {
     document.getElementById("tab-" + id).classList.toggle("hidden", id !== name);
   }
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  if (name === "workbench" && !isScanning) {
+    api("/api/workbench/refresh", "POST").then(() => refresh(true)).catch(() => {});
+  }
 }
 
 function setRouteMode(mode) {
@@ -382,35 +402,42 @@ function render() {
       ${acts ? `<div style="margin-top:10px">${acts}</div>` : ""}`;
   }
 
-  // Guard card
+  // Guard card (preserve focused inputs during background refresh)
   const running = g.running;
   const tripped = g.tripped;
   const suggestedPort = g.upstreamPort || g.detectedPort || (sp.enabled && sp.port ? sp.port : 7897);
-  document.getElementById("guardCard").innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-      <div>
-        <strong>本地无管理员熔断守卫（HTTP &amp; SOCKS5 上游自动桥接）</strong>
-        ${running ? `<span class="pill ${tripped ? "danger" : "ok"}">${tripped ? "已熔断阻断" : "护卫中 · 活跃隧道 " + (g.activeTunnels || 0)}</span>` : ""}
-        ${g.processTZ ? `<span class="pill ok">进程 TZ=${esc(g.processTZ)}</span>` : ""}
-        <div class="sub">仅在 127.0.0.1 建透明熔断口，漂移至不支持地区或切换节点时毫秒级切断 Claude，绝不修改 Windows 全局时区。</div>
+  const guardEl = document.getElementById("guardCard");
+  const guardEditing = !running && guardEl && guardEl.contains(document.activeElement);
+  if (!guardEditing) {
+    const portVal = userPortDraft !== null ? userPortDraft : suggestedPort;
+    const locVal = userLocaleDraft !== null ? userLocaleDraft : (g.injectLocale !== false);
+    const ipVal = userStrictDraft !== null ? userStrictDraft : !!g.strictIPLock;
+    guardEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <div>
+          <strong>本地无管理员熔断守卫（HTTP &amp; SOCKS5 上游自动桥接）</strong>
+          ${running ? `<span class="pill ${tripped ? "danger" : "ok"}">${tripped ? "已熔断阻断" : "护卫中 · 活跃隧道 " + (g.activeTunnels || 0)}</span>` : ""}
+          ${g.processTZ ? `<span class="pill ok">进程 TZ=${esc(g.processTZ)}</span>` : ""}
+          <div class="sub">仅在 127.0.0.1 建透明熔断口，漂移至不支持地区或切换节点时毫秒级切断 Claude，绝不修改 Windows 全局时区。</div>
+        </div>
+        <div class="toolbar">
+          ${running ? `
+            <button onclick="recheckGuard(false)">立即复检</button>
+            ${tripped ? `<button class="primary" onclick="recheckGuard(true)">接受新出口并解除</button>` : `<button onclick="tripGuard()">手动熔断</button>`}
+            <button class="danger" onclick="stopGuard()">关闭并恢复</button>
+          ` : `
+            <span class="mono muted">127.0.0.1:</span>
+            <input id="upPort" type="number" style="width:86px" value="${esc(portVal)}" oninput="userPortDraft=this.value" />
+            <label class="chk"><input id="chkLocale" type="checkbox" ${locVal ? "checked" : ""} onchange="userLocaleDraft=this.checked" />进程 TZ/LANG</label>
+            <label class="chk"><input id="chkStrictIP" type="checkbox" ${ipVal ? "checked" : ""} onchange="userStrictDraft=this.checked" />锁固定 IP</label>
+            <button class="primary" onclick="startGuard()">启动熔断守卫</button>
+          `}
+        </div>
       </div>
-      <div class="toolbar">
-        ${running ? `
-          <button onclick="recheckGuard(false)">立即复检</button>
-          ${tripped ? `<button class="primary" onclick="recheckGuard(true)">接受新出口并解除</button>` : `<button onclick="tripGuard()">手动熔断</button>`}
-          <button class="danger" onclick="stopGuard()">关闭并恢复</button>
-        ` : `
-          <span class="mono muted">127.0.0.1:</span>
-          <input id="upPort" type="number" style="width:86px" value="${esc(suggestedPort)}" />
-          <label class="chk"><input id="chkLocale" type="checkbox" ${g.injectLocale !== false ? "checked" : ""} />进程 TZ/LANG</label>
-          <label class="chk"><input id="chkStrictIP" type="checkbox" ${g.strictIPLock ? "checked" : ""} />锁固定 IP</label>
-          <button class="primary" onclick="startGuard()">启动熔断守卫</button>
-        `}
-      </div>
-    </div>
-    ${running ? `<div class="note mono muted">127.0.0.1:${g.guardPort} → ${g.upstreamProtocol === "socks5" ? "SOCKS5 " : ""}:${g.upstreamPort} · 出口 ${esc(g.lastVerifiedIP)} (${esc(g.lastVerifiedCountry)})</div>` : ""}
-    ${g.note ? `<div class="note ok">${esc(g.note)}</div>` : ""}
-    ${g.error ? `<div class="note danger">${esc(g.error)}</div>` : ""}`;
+      ${running ? `<div class="note mono muted">127.0.0.1:${g.guardPort} → ${g.upstreamProtocol === "socks5" ? "SOCKS5 " : ""}:${g.upstreamPort} · 出口 ${esc(g.lastVerifiedIP)} (${esc(g.lastVerifiedCountry)})</div>` : ""}
+      ${g.note ? `<div class="note ok">${esc(g.note)}</div>` : ""}
+      ${g.error ? `<div class="note danger">${esc(g.error)}</div>` : ""}`;
+  }
 
   // Client routes
   const routeStates = state.clientRoutes || {};
@@ -510,17 +537,26 @@ function render() {
 
   // Workbench
   const browsers = state.browsers || [];
-  document.getElementById("browserCard").innerHTML = `
-    <strong>隔离浏览器工作台（Web 版 claude.ai）</strong>
-    <div class="sub">独立 --user-data-dir、禁 QUIC、防 WebRTC 直连 UDP、HTTP 代理、自动写 Accept-Language 与进程 TZ，不弹提示横幅，绝不复制日常书签。</div>
-    <div class="toolbar" style="margin-top:10px">
-      <select id="selBrowser">${browsers.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join("") || `<option value="">未检测到 Chromium 浏览器</option>`}</select>
-      <input id="txtURL" type="text" value="https://claude.ai" style="width:240px" />
-      <button class="primary" ${browsers.length ? "" : "disabled"} onclick="launchBrowser()">启动隔离浏览器</button>
-    </div>`;
+  const browserEl = document.getElementById("browserCard");
+  if (!browserEl || !browserEl.contains(document.activeElement)) {
+    const selectedBrowser = userBrowserDraft && browsers.some(b => b.id === userBrowserDraft) ? userBrowserDraft : (browsers[0]?.id || "");
+    const urlVal = userURLDraft !== null ? userURLDraft : "https://claude.ai";
+    browserEl.innerHTML = `
+      <strong>隔离浏览器工作台（Web 版 claude.ai）</strong>
+      <div class="sub">独立 --user-data-dir、禁 QUIC、防 WebRTC 直连 UDP、HTTP 代理、自动写 Accept-Language 与进程 TZ，不弹提示横幅，绝不复制日常书签。</div>
+      <div class="toolbar" style="margin-top:10px">
+        <select id="selBrowser" onchange="userBrowserDraft=this.value">${browsers.map(b => `<option value="${esc(b.id)}" ${b.id === selectedBrowser ? "selected" : ""}>${esc(b.name)}</option>`).join("") || `<option value="">未检测到 Chromium 浏览器</option>`}</select>
+        <input id="txtURL" type="text" value="${esc(urlVal)}" oninput="userURLDraft=this.value" style="width:240px" />
+        <button class="primary" ${browsers.length ? "" : "disabled"} onclick="launchBrowser()">启动隔离浏览器</button>
+      </div>`;
+  }
 
+  const desktopBadge = state.desktopVersion ? `<span class="pill ok">v${esc(state.desktopVersion)}</span>` : "";
   document.getElementById("desktopCard").innerHTML = `
-    <strong>Claude Desktop（Windows 对齐启动）</strong>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong>Claude Desktop（Windows 对齐启动）</strong>
+      ${desktopBadge}
+    </div>
     <div class="sub">同时锁死 Chromium 渲染层（--proxy-server + --disable-quic）与 Electron Node 主进程代理，并注入进程级 TZ/LANG。</div>
     <div class="toolbar" style="margin-top:10px">
       <span class="mono muted">${esc(state.desktopExe || "未检测到 Claude Desktop")}</span>
@@ -581,18 +617,37 @@ function render() {
       </tr>`).join("") || `<tr><td colspan="4" class="muted">暂无采样记录</td></tr>`}</tbody></table>`;
 }
 
-// Wait briefly for Wails runtime bindings when running inside native WebView2 desktop window.
-async function waitForDesktopBridge() {
-  if (!window.WailsInvoke) return;
-  for (let i = 0; i < 40; i++) {
-    if (isDesktopApp()) return;
+// Wait for Wails runtime bindings when running inside native WebView2 desktop window.
+async function waitForDesktopBridge(maxWaitMs = 8000) {
+  if (isDesktopApp()) return true;
+  if (!isWailsHost()) return false;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (isDesktopApp()) return true;
     await new Promise(r => setTimeout(r, 25));
   }
+  return isDesktopApp();
 }
+
+document.addEventListener("keydown", e => {
+  if (e.ctrlKey && !e.altKey && !e.shiftKey) {
+    const map = { "1": "readings", "2": "symbiosis", "3": "workbench", "4": "audit", "5": "history" };
+    if (map[e.key]) {
+      e.preventDefault();
+      switchTab(map[e.key]);
+    }
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (!isScanning) {
+    api("/api/workbench/refresh", "POST").then(() => refresh(true)).catch(() => {});
+  }
+});
 
 // Initial boot: render instant local scan first, then automatically run online check so real results show immediately.
 (async function boot() {
-  await waitForDesktopBridge();
+  await waitForDesktopBridge(8000);
   await refresh(false);
   if (!state.snapshot || !state.snapshot.online) {
     await scan(true);

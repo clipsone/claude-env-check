@@ -89,12 +89,13 @@ jobs:
           $env:CLAUDE_ENV_WIN_E2E = "1"
           go test -v -count=1 -run TestWindows ./internal
 
-      - name: Run Real NSIS Install, Native WebView2 GUI Launch, Screenshot & Uninstall Smoke Test
+      - name: Run Real NSIS Install, Portable EXE, Native WebView2 GUI Launch, Multi-Tab Screenshots & Uninstall Smoke Test
         working-directory: windows
         shell: pwsh
         run: |
           $setup = (Get-ChildItem ..\build\*-windows-x64-setup.exe | Select-Object -First 1).FullName
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e_smoke.ps1 -SetupExe $setup -OutDir ..\build\e2e
+          $portable = (Get-ChildItem ..\build\*-windows-x64-portable.exe | Select-Object -First 1).FullName
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\e2e_smoke.ps1 -SetupExe $setup -PortableExe $portable -OutDir ..\build\e2e
 
       - name: Upload Windows E2E Desktop Screenshots
         if: always()

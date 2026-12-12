@@ -1445,7 +1445,11 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 			runState = "运行中"
 			det = audit.DesktopPath + " · 注意：Claude Desktop 不读取 ~/.claude/settings.json，建议在工作台对齐启动"
 		}
-		readings = append(readings, Reading{ID: "desktop", Title: "Claude Desktop", Category: "claude", Value: "已安装（" + runState + "）", Detail: det, Severity: "ok"})
+		val := "已安装（" + runState + "）"
+		if audit.DesktopVersion != "" {
+			val = "已安装 · " + audit.DesktopVersion + "（" + runState + "）"
+		}
+		readings = append(readings, Reading{ID: "desktop", Title: "Claude Desktop", Category: "claude", Value: val, Detail: det, Severity: "ok"})
 	} else {
 		readings = append(readings, Reading{ID: "desktop", Title: "Claude Desktop", Category: "claude", Value: "未检测到安装", Detail: "已扫描 %LOCALAPPDATA%\\AnthropicClaude 及 WindowsApps", Severity: "neutral"})
 	}

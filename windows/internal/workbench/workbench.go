@@ -161,6 +161,30 @@ func DiscoverClaudeDesktopExe() string {
 	return DiscoverClaudeDesktopExeIn(os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"))
 }
 
+func DiscoverClaudeDesktopVersion() string {
+	return DiscoverClaudeDesktopVersionIn(os.Getenv("LOCALAPPDATA"))
+}
+
+func DiscoverClaudeDesktopVersionIn(localApp string) string {
+	if localApp == "" {
+		return ""
+	}
+	matches, err := filepath.Glob(filepath.Join(localApp, "AnthropicClaude", "app-*", "claude.exe"))
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		return compareAppExeVersionDesc(matches[i], matches[j])
+	})
+	for _, p := range matches {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			dir := filepath.Base(filepath.Dir(p))
+			return strings.TrimPrefix(strings.TrimSpace(dir), "app-")
+		}
+	}
+	return ""
+}
+
 func DiscoverClaudeDesktopExeIn(localApp, pf string) string {
 	var candidates []string
 	if localApp != "" {

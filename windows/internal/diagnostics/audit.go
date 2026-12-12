@@ -48,6 +48,7 @@ type ClaudeAuditReport struct {
 	ProcessEnvOverrides    []string             `json:"processEnvOverrides,omitempty"`
 	ShellOverrides         []ShellOverride      `json:"shellOverrides,omitempty"`
 	DesktopPath            string               `json:"desktopPath,omitempty"`
+	DesktopVersion         string               `json:"desktopVersion,omitempty"`
 	DesktopFound           bool                 `json:"desktopFound"`
 	DesktopRunning         bool                 `json:"desktopRunning"`
 }
@@ -80,6 +81,7 @@ func InspectClaudeAudit(home string) ClaudeAuditReport {
 	sort.Strings(report.ProcessEnvOverrides)
 
 	report.DesktopPath = workbench.DiscoverClaudeDesktopExe()
+	report.DesktopVersion = workbench.DiscoverClaudeDesktopVersion()
 	report.DesktopFound = report.DesktopPath != ""
 	report.DesktopRunning = workbench.IsClaudeDesktopRunning()
 	return report

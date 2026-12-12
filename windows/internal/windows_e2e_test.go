@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -279,4 +280,114 @@ func TestWindowsRealOnline20ItemScanE2E(t *testing.T) {
 	if !strings.Contains(byID["os"].Value, "Windows") {
 		t.Fatalf("OS reading did not report Windows: %+v", byID["os"])
 	}
+}
+
+func TestWindowsRealLocalDataAndInPlaceDesktopUpdateE2E(t *testing.T) {
+	requireWinE2E(t)
+
+	tmpHome := t.TempDir()
+	tmpLocalApp := filepath.Join(tmpHome, "AppData", "Local")
+	tmpAppData := filepath.Join(tmpHome, "AppData", "Roaming")
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("LOCALAPPDATA", tmpLocalApp)
+	t.Setenv("APPDATA", tmpAppData)
+
+	// Start a live loopback TCP listener so settings.json proxy port is verified alive.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	livePort := ln.Addr().(*net.TCPAddr).Port
+
+	// Seed ~/.claude/settings.json
+	claudeCfgDir := filepath.Join(tmpHome, ".claude")
+	if err := os.MkdirAll(claudeCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := fmt.Sprintf(`{"env":{"HTTPS_PROXY":"http://127.0.0.1:%d","TZ":"America/New_York"}}`, livePort)
+	if err := os.WriteFile(filepath.Join(claudeCfgDir, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed ~/.local/bin/claude.cmd
+	cliDir := filepath.Join(tmpHome, ".local", "bin")
+	if err := os.MkdirAll(cliDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cliCmd := filepath.Join(cliDir, "claude.cmd")
+	if err := os.WriteFile(cliCmd, []byte("@echo off\r\necho 2.1.345 (Claude Code)\r\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed %LOCALAPPDATA%\AnthropicClaude\app-9.9.0 and app-19.9903.1
+	writeDesktop := func(ver string) string {
+		p := filepath.Join(tmpLocalApp, "AnthropicClaude", "app-"+ver, "claude.exe")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeDesktop("9.9.0")
+	exe19 := writeDesktop("19.9903.1")
+
+	engine := webui.NewEngine()
+	defer engine.Shutdown()
+
+	readState := func() (desktopExe, desktopVer string, readings map[string]string) {
+		raw, err := engine.CallAPI(http.MethodGet, "/api/state", "")
+		if err != nil {
+			t.Fatalf("CallAPI /api/state failed: %v", err)
+		}
+		var st struct {
+			DesktopExe     string `json:"desktopExe"`
+			DesktopVersion string `json:"desktopVersion"`
+			Snapshot       struct {
+				Readings []struct {
+					ID    string `json:"id"`
+					Value string `json:"value"`
+				} `json:"readings"`
+			} `json:"snapshot"`
+		}
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			t.Fatalf("unmarshal /api/state failed: %v", err)
+		}
+		readings = map[string]string{}
+		for _, r := range st.Snapshot.Readings {
+			readings[r.ID] = r.Value
+		}
+		return st.DesktopExe, st.DesktopVersion, readings
+	}
+
+	exe, ver, r1 := readState()
+	if exe != exe19 || ver != "19.9903.1" {
+		t.Fatalf("expected desktop %q / 19.9903.1, got %q / %q", exe19, exe, ver)
+	}
+	if !strings.Contains(r1["desktop"], "19.9903.1") {
+		t.Fatalf("desktop reading missing 19.9903.1: %q", r1["desktop"])
+	}
+	if !strings.Contains(r1["cli"], "2.1.345") {
+		t.Fatalf("cli reading missing 2.1.345: %q", r1["cli"])
+	}
+	if !strings.Contains(r1["cfg"], fmt.Sprintf("127.0.0.1:%d", livePort)) {
+		t.Fatalf("cfg reading missing live proxy port %d: %q", livePort, r1["cfg"])
+	}
+
+	// Simulate in-place Squirrel update to app-20.0.1 while engine stays running
+	exe20 := writeDesktop("20.0.1")
+	if _, err := engine.CallAPI(http.MethodPost, "/api/workbench/refresh", "{}"); err != nil {
+		t.Fatalf("CallAPI /api/workbench/refresh failed: %v", err)
+	}
+	exeAfter, verAfter, r2 := readState()
+	if exeAfter != exe20 || verAfter != "20.0.1" {
+		t.Fatalf("expected upgraded desktop %q / 20.0.1, got %q / %q", exe20, exeAfter, verAfter)
+	}
+	if !strings.Contains(r2["desktop"], "20.0.1") {
+		t.Fatalf("desktop reading did not refresh in-place to 20.0.1: %q", r2["desktop"])
+	}
+	t.Logf("Verified real Windows local data + in-place Desktop update: %s -> %s", r1["desktop"], r2["desktop"])
 }

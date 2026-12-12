@@ -30,11 +30,17 @@ func TestDiscoverClaudeDesktopExeSortsAppVersionsNumerically(t *testing.T) {
 	if got := DiscoverClaudeDesktopExeIn(localApp, pf); got != latest {
 		t.Fatalf("expected newest numeric version %q, got %q", latest, got)
 	}
+	if ver := DiscoverClaudeDesktopVersionIn(localApp); ver != "19.9903.1" {
+		t.Fatalf("expected newest desktop version 19.9903.1, got %q", ver)
+	}
 
 	// Simulate an in-place upgrade adding app-20.0.0
 	newer := writeExe(filepath.Join("AnthropicClaude", "app-20.0.0", "claude.exe"))
 	if got := DiscoverClaudeDesktopExeIn(localApp, pf); got != newer {
 		t.Fatalf("expected newly installed version %q after update, got %q", newer, got)
+	}
+	if ver := DiscoverClaudeDesktopVersionIn(localApp); ver != "20.0.0" {
+		t.Fatalf("expected upgraded desktop version 20.0.0, got %q", ver)
 	}
 
 	if got := DiscoverClaudeDesktopExeIn("", ""); got != "" {
