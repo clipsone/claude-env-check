@@ -1,0 +1,33 @@
+name: Feature request · 功能建议
+description: Describe a task the app could make easier · 说说希望改进的使用场景
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English and Chinese are welcome. Please keep personal details and configuration files private.
+        欢迎使用中文或英文。请省略个人信息和配置文件。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform · 平台
+      options:
+        - macOS
+        - Windows
+        - Both · 双平台
+        - Other · 其他
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do? · 使用场景
+      description: Where does the current workflow get in your way? 现在哪一步最费力？
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would help? · 期望的改进
+      description: Describe the result you would like to see. 请举例说明你希望看到的结果。
+    validations:
+      required: true

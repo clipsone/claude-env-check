@@ -1,0 +1,47 @@
+name: Bug report · 问题反馈
+description: Report a crash, unexpected result or installation problem · 反馈崩溃、误判或安装问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English and Chinese are welcome. Issues are public. Please omit full reports, audit logs, configuration files and personal information.
+        欢迎用中文或英文反馈。这里是公开页面，请勿粘贴完整报告、连接日志、配置文件或个人信息。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform · 平台
+      options:
+        - macOS · Apple Silicon
+        - Windows · Installer 安装版
+        - Windows · Portable 便携版
+        - Source build · 源码构建
+        - Other · 其他
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: OS and app versions · 系统和应用版本
+      placeholder: Windows 11 24H2, v1.3.3
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce · 复现步骤
+      description: Which controls did you use and in what order? 请写下最少的复现步骤。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results · 预期和实际结果
+      description: Include the affected check or error message. 请注明检测项或错误提示。
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Optional issue summary · 可选的 Issue 摘要
+      description: Use “复制 Issue 摘要” in v1.4.0 or later. Review the text before posting. 请使用「复制 Issue 摘要」并先检查内容。旧版可留空。
+      render: text
