@@ -10,8 +10,6 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
-const appVersion = "1.3.3"
-
 func main() {
 	silent := flag.Bool("silent", false, "Start silently in system tray and auto-start guard when proxy is ready")
 	noBrowser := flag.Bool("no-browser", false, "Do not open dashboard browser automatically on launch")
@@ -19,7 +17,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("Claude Environment Check (Windows) v%s\n", appVersion)
+		fmt.Printf("Claude Environment Check (Windows) v%s\n", webui.AppVersion)
 		return
 	}
 
@@ -36,7 +34,7 @@ func main() {
 		workbench.OpenURL(url)
 	}
 
-	tray.Run("Claude 环境体检 v"+appVersion, tray.Callbacks{
+	tray.Run("Claude 环境体检 v"+webui.AppVersion, tray.Callbacks{
 		OnOpen:    func() { workbench.OpenURL(url) },
 		OnRecheck: func() { engine.RecheckGuard(false) },
 		OnTrip:    func() { engine.ManualTrip() },
