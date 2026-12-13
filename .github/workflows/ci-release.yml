@@ -143,16 +143,15 @@ jobs:
               exit 1
             fi
           done
+          mkdir verified
+          mv -- "${files[@]}" verified/
+          cd verified
           sha256sum -- "${files[@]}" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/Claude-Environment-Check-*-arm64.dmg
-            dist/Claude-Environment-Check-*-windows-x64-setup.exe
-            dist/Claude-Environment-Check-*-windows-x64-portable.exe
-            dist/SHA256SUMS.txt
+          files: dist/verified/*
           fail_on_unmatched_files: true
           draft: true
           generate_release_notes: true
