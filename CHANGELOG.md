@@ -2,7 +2,7 @@
 
 Dates use UTC. Each version links to the original release notes and downloads.
 
-## Unreleased · 待发布
+## [v1.4.0](https://github.com/clipsone/claude-env-check/releases/tag/v1.4.0) · 2026-12-13
 
 - Both clients can copy an issue summary with fixed check names and statuses. Detailed reports now explain which information may be private.
 - CI checks desktop and installer versions and verifies that all three packages are present before staging a release.
