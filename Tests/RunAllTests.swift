@@ -251,16 +251,46 @@ struct RunAllTests {
         testPhase4LazyVergeScriptInstaller(tmpRoot: tmpRoot)
         await testV120Features(tmpRoot: tmpRoot)
         testUnconfirmedProbes()
+        testIssueSummary()
         await testTripDuringAdmission()
         await testManagedClientRoutes(tmpRoot: tmpRoot)
         await testFreshBundleVersionAfterInPlaceUpdate(tmpRoot: tmpRoot)
         testClaudeCLIPathPriority(tmpRoot: tmpRoot)
 
-        print("PASS: All \(passedCount) assertions succeeded across Phases 1–4 + v1.2.0!")
+        print("PASS: All \(passedCount) assertions succeeded.")
 
         if liveMode {
             await runLiveSmokeChecks(tmpRoot: tmpRoot)
         }
+    }
+
+    static func testIssueSummary() {
+        let sample = Snapshot(
+            capturedAt: Date(), online: true, probeRouteDescription: "private route",
+            observedExitCountry: "US", observedExitTimeZone: "America/New_York",
+            readings: [
+                .claudeCLI: Reading("/Users/example/bin/claude", severity: .ok),
+                .api: Reading("192.0.2.1", severity: .danger, detail: "private detail"),
+                .dnsLeak: .unconfirmed("resolver"),
+                .dns: Reading("192.0.2.2", severity: .ok),
+                .claudeWeb: .pending,
+                .proxy: Reading("local proxy", severity: .caution),
+                .locale: Reading("en_US")
+            ]
+        )
+        let expected = """
+        claude-env-check v\(UpdateChecker.currentAppVersion) | macOS | online
+        danger: api
+        caution: proxy
+        unconfirmed: dnsLeak
+        pending: claudeWeb
+        ok: claudeCLI, dns
+        neutral: locale
+        """
+        check(sample.issueSummary() == expected, "Issue summary uses only check names and states")
+        check(sample.markdownReport().contains("private detail"), "Detailed local report retains diagnostic context")
+        let local = Snapshot(capturedAt: Date(), readings: [:])
+        check(local.issueSummary().hasSuffix("| macOS | local"), "Empty local scans do not invent results")
     }
 
     // MARK: - Phase 1 Tests

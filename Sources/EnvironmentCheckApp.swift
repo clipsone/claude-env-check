@@ -119,7 +119,8 @@ private final class CheckModel: ObservableObject {
     @Published var confirmClearBaselines = false
     @Published var confirmClearHistory = false
     @Published var confirmClearAudit = false
-    @Published private(set) var copiedReport = false
+    @Published private(set) var copyMessage: String?
+    private var clearCopyMessage: Task<Void, Never>?
     @Published private(set) var exportMessage: String?
 
     init(guardEngine: ProtectionGuardEngine) {
@@ -192,15 +193,21 @@ private final class CheckModel: ObservableObject {
         }
     }
 
-    func copyReport() {
+    func copyReport(issueSummary: Bool) {
         guard let current else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(current.markdownReport(), forType: .string)
-        copiedReport = true
-        Task {
+        let text = issueSummary ? current.issueSummary() : current.markdownReport()
+        if pasteboard.setString(text, forType: .string) {
+            copyMessage = issueSummary ? "已复制 Issue 摘要" : "已复制完整报告，请留意隐私"
+        } else {
+            copyMessage = "复制失败，请重试"
+        }
+        clearCopyMessage?.cancel()
+        clearCopyMessage = Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            copiedReport = false
+            guard !Task.isCancelled else { return }
+            copyMessage = nil
         }
     }
 
@@ -539,13 +546,12 @@ private struct CheckView: View {
                 Spacer(minLength: 12)
                 HStack(spacing: 9) {
                     Button {
-                        model.copyReport()
+                        model.copyReport(issueSummary: false)
                     } label: {
-                        Label(model.copiedReport ? "已复制" : "复制报告",
-                              systemImage: model.copiedReport ? "checkmark" : "doc.on.doc")
+                        Label("复制报告", systemImage: "doc.on.doc")
                     }
                     .disabled(model.current == nil)
-                    .help("复制脱敏 Markdown 体检报告到剪贴板")
+                    .help("复制完整 Markdown 报告，可能包含 IP 地址、本机路径和网络配置")
 
                     Button {
                         Task {
@@ -624,11 +630,15 @@ private struct CheckView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 } else if let current = model.current {
-                    Text("采样于 \(current.capturedAt.formatted(date: .abbreviated, time: .standard))")
+                    Text(model.copyMessage ?? "采样于 \(current.capturedAt.formatted(date: .abbreviated, time: .standard))")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                    Button("复制 Issue 摘要") {
+                        model.copyReport(issueSummary: true)
+                    }
+                    .help("只复制应用版本、平台、检测模式和各检测项的状态，供公开反馈使用")
                 }
             }
         }

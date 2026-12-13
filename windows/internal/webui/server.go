@@ -757,6 +757,7 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"version":             AppVersion,
 		"snapshot":            e.snapshot,
+		"issueSummary":        e.snapshot.IssueSummary(AppVersion),
 		"guard":               g,
 		"routeMode":           e.routeMode,
 		"manualPort":          e.manualPort,

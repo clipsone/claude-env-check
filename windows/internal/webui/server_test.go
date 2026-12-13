@@ -77,8 +77,9 @@ func TestEngineCallAPIInProcessWailsIPC(t *testing.T) {
 		t.Fatalf("CallAPI /api/state failed: %v", err)
 	}
 	var st struct {
-		Version  string `json:"version"`
-		Snapshot struct {
+		Version      string `json:"version"`
+		IssueSummary string `json:"issueSummary"`
+		Snapshot     struct {
 			Readings []any `json:"readings"`
 		} `json:"snapshot"`
 	}
@@ -87,6 +88,9 @@ func TestEngineCallAPIInProcessWailsIPC(t *testing.T) {
 	}
 	if st.Version != AppVersion || len(st.Snapshot.Readings) != 20 {
 		t.Fatalf("unexpected state payload: version=%q readings=%d", st.Version, len(st.Snapshot.Readings))
+	}
+	if !strings.HasPrefix(st.IssueSummary, "claude-env-check v"+AppVersion+" | Windows | local\n") {
+		t.Fatalf("unexpected local issue summary: %q", st.IssueSummary)
 	}
 
 	mdRaw, err := e.CallAPI(http.MethodGet, "/api/report/markdown", "")

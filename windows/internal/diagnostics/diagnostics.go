@@ -1666,7 +1666,39 @@ func buildVerdict(online bool, routeLabel string, readings []Reading) Verdict {
 	return v
 }
 
-// MarkdownReport generates a sanitized Markdown diagnostic report matching macOS Snapshot.markdownReport().
+// IssueSummary shares the macOS check names. Only these fixed identifiers and
+// statuses belong in public reports, never free text from the scan.
+func (s Snapshot) IssueSummary(version string) string {
+	names := map[string]string{
+		"api": "api", "claudeWeb": "claudeWeb", "egress": "egressRegion",
+		"consensus": "geoConsensus", "exitQuality": "exitQuality",
+		"reputation": "ipReputation", "ipv6": "ipv6Leak", "drift": "exitDrift",
+		"dns": "dnsLeak", "tun": "tunCapture", "sysProxy": "proxy", "sysDNS": "dns",
+		"cli": "claudeCLI", "cfg": "claudeProxyConfig", "conflicts": "configConflicts",
+		"desktop": "desktop", "tz": "timeZone", "lang": "language",
+		"locale": "locale", "os": "system",
+	}
+	groups := make(map[string][]string)
+	for _, reading := range s.Readings {
+		if name, known := names[reading.ID]; known {
+			groups[reading.Severity] = append(groups[reading.Severity], name)
+		}
+	}
+	mode := "local"
+	if s.Online {
+		mode = "online"
+	}
+	lines := []string{fmt.Sprintf("claude-env-check v%s | Windows | %s", version, mode)}
+	for _, status := range []string{"danger", "caution", "unconfirmed", "pending", "ok", "neutral"} {
+		if checks := groups[status]; len(checks) > 0 {
+			sort.Strings(checks)
+			lines = append(lines, status+": "+strings.Join(checks, ", "))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// MarkdownReport generates the detailed report for local troubleshooting.
 func (s Snapshot) MarkdownReport(version string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Claude 环境体检报告 (v%s · Windows)\n\n", version)
@@ -1728,6 +1760,6 @@ func (s Snapshot) MarkdownReport(version string) string {
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("> 说明：报告已自动脱敏，不包含任何 API Key、Cookie 或账号凭证。\n")
+	b.WriteString("> 完整报告可能包含 IP 地址、本机路径和网络配置。公开反馈请使用「复制 Issue 摘要」。\n")
 	return b.String()
 }
