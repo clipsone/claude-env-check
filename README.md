@@ -1,61 +1,85 @@
-# Claude 环境体检 (v1.3.3 · macOS + Windows 双平台)
+# Claude 环境体检 · Claude Environment Check
 
-原生轻量级、零 Root / 零管理员权限的 **Claude 本地熔断守卫 + Clash/Mihomo 深度共生 + 多源 IP 黑名单投票 + 全家桶隔离工作台**：
+[English guide](README.en.md) · [下载最新版](https://github.com/clipsone/claude-env-check/releases/latest) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/clipsone/claude-env-check/issues/new/choose) · [参与开发](CONTRIBUTING.md)
 
-- **macOS 原生版（Apple Silicon macOS 13+）**：纯 Swift 6 / SwiftUI 原生应用（< 5 MB，零 Node.js，零 Root 守护进程，配备原生 Retina 应用图标）。
-- **Windows 原生桌面版（Windows 10/11 x64）**：Go + Wails v2（系统原生 Edge WebView2 独立桌面窗口 + Win32 系统托盘 + 单实例防重复打开 + 标准 **x64 NSIS 安装包**，同时提供便携版 `.exe`）。
+A desktop diagnostic tool for Claude Code, Claude Desktop and Claude Web on macOS and Windows. Check installed versions, spot conflicting settings and compare local results with live connectivity checks. The interface is in Simplified Chinese.
 
-## 核心能力（v1.3.3 全平台闭环）
+如果 Claude Desktop 已更新，终端里却仍显示旧版，或网页可以打开、Claude Code 却无法连接，可以先用这款工具核对客户端版本、配置来源和网络状态。两端均提供 **20 项检测**，可以单独使用检测功能。
 
-1. **联网与本机体检及多源黑名单核验**：
-   - Anthropic 官方 **185 国**支持清单校验（新加坡/台湾/英/德/法/加/日/美等）；
-   - 三源 GeoIP 交叉核验（`ipwho.is` + `ipinfo.io`/`api.ip.sb` + `Cloudflare Trace`）+ 统一 ASN 住宅/云机房推断；
-   - **内置多源 IP 黑名单与纯净度投票**：并行实测 `Spamhaus ZEN / DROP`、`Tor 出口库`、`DroneBL`、`UCEPROTECT L1` 与 ASN 特征，精准过滤公共 DNS 限流码（`127.255.255.*`）与住宅动态段（PBL `127.0.0.10/.11`），显示已完成的来源数量，查询超时或被拒绝时标为「无法确认」；
-   - IPv4/IPv6 双栈防泄漏 + 真实 DNS 递归出口与 ECS 网段泄漏实测 + Fake-IP TUN 探测 + 进程级 `TZ` 对齐识别 + 48h 漂移分级预警与一键重置。
-2. **本地无 Root/无管理员熔断转发网关（支持 HTTP CONNECT & 纯 SOCKS5 上游）**：
-   - 所有守护入口仅监听 `127.0.0.1`，通用入口优先使用 `17899`，透明转发（零 MITM、拒绝回环 SSRF `403`），**自动识别 HTTP CONNECT 与 RFC 1928 纯 SOCKS5 上游**（可把纯 SOCKS5 代理自动桥接给只认 HTTP 代理的 Claude Code）；
-   - 30 秒后台巡检 + **2 秒本地 Clash 节点切换秒级预熔断** + macOS 网卡变化与休眠唤醒 Fail-Closed，出口漂移或代理掉线时**毫秒级切断所有活跃隧道并返回 HTTP 503**，绝不影响其他应用或公司 VPN。
-3. **多代理客户端自动发现 & 一键防泄漏脚本**：
-   - 独立双协议探测 HTTP + SOCKS5，兼容 Clash Verge Rev / 旧版 Clash Verge / Mihomo Party / FlClash / Surge / Stash / v2rayN / Hiddify / Sing-box；
-   - 直连 Clash/Mihomo External Controller（macOS 原生支持 Unix Socket + TCP，Windows 支持 TCP）监控 `/connections` 并一键切断违规直连；
-   - **多客户端懒人一键写入防泄漏脚本**：支持 **Clash Verge Rev、旧版 Clash Verge、Mihomo Party、FlClash**，自动原子备份原脚本、IIFE 串联保留用户自定义逻辑、支持一键无损还原。
-4. **开机静默常驻与自动护卫**：
-   - macOS 使用原生 `SMAppService.mainApp` 登录项（免 Root），Windows 使用当前用户 `HKCU\...\Run`（免管理员），重启后静默驻留菜单栏/托盘并自动等待代理就绪拉起守卫。
-5. **终端防漏安全壳（`claude-safe`）**：
-   - 一键安装 `~/.local/bin/claude-safe`（macOS）或 `%USERPROFILE%\.local\bin\claude-safe.cmd`（Windows）；
-   - 每次启动 Claude Code 前 < 50ms 探测本地 `127.0.0.1:<port>/__claude_guard_health`（零外网流量），守卫离线或熔断时直接拦截并提示原因，彻底杜绝忘开守卫裸连。
-6. **Claude 全家桶安全工作台**：
-   - **隔离浏览器启动器**：以独立 `--user-data-dir` 启动本机 Chrome / Edge / Brave / Vivaldi，自动启用 `--disable-quic`、防 WebRTC 直连 UDP、`Accept-Language` 自动写入 `Default/Preferences` 与进程级 `TZ`（零 Chrome 不受支持标记横幅、绝不复制日常书签）；
-   - **Claude Desktop 对齐启动与安全清理**：同时锁定 Chromium 渲染层（`--proxy-server` + `--disable-quic`）与 Electron Node 主进程代理，macOS 版支持按项勾选并仅移入系统废纸篓（绝不触碰 `~/.claude`）；
-   - **客户端守卫状态**：首页分别显示 Claude Code、Claude Desktop 和工作台浏览器的「未配置 / 待验证 / 已验证」。通过工作台启动 Desktop 或浏览器，并在启用守卫后重新打开 Claude Code。守卫在对应的本地入口成功转发 Claude 流量后更新状态，熔断后等待重新验证。
-   - **48h 连接审计（CSV/JSON 导出）+ 48h 出口漂移历史 + 被动式 GitHub Releases 更新检查**。
+[![构建与测试](https://github.com/clipsone/claude-env-check/actions/workflows/ci-release.yml/badge.svg?branch=main)](https://github.com/clipsone/claude-env-check/actions/workflows/ci-release.yml) [![GitHub Release](https://img.shields.io/github/v/release/clipsone/claude-env-check)](https://github.com/clipsone/claude-env-check/releases/latest) [![MIT](https://img.shields.io/badge/license-MIT-16766d)](LICENSE)
 
-## 下载安装
+## 选择安装包
 
-前往 [GitHub Releases](https://github.com/clipsone/claude-env-check/releases) 下载对应平台安装包：
+打开 [GitHub Releases](https://github.com/clipsone/claude-env-check/releases/latest)，在 **Assets** 中按文件名末尾选择。`*` 代表版本号。应用界面为简体中文。
 
-- **macOS (Apple Silicon, macOS 13+)**：下载 `Claude-Environment-Check-*-arm64.dmg`，拖入「应用程序」。
-  - 首次打开若遇本地签名提示，在「访达 → 应用程序」中右键选择「打开」，或运行 `xattr -dr com.apple.quarantine "/Applications/Claude 环境体检.app"`。
-- **Windows (Windows 10/11 64 位)**：
-  - **推荐**：下载 `Claude-Environment-Check-*-windows-x64-setup.exe` 标准安装向导（自动创建桌面与开始菜单快捷方式、自动检查 WebView2 运行时、支持控制面板标准卸载）。
-  - **便携版**：也可下载 `Claude-Environment-Check-*-windows-x64-portable.exe` 双击直接打开独立桌面窗口。
+| 系统 | 文件名末尾 | 打开方式 |
+| --- | --- | --- |
+| macOS 13 及以上，Apple Silicon | `*-arm64.dmg` | 挂载磁盘映像，把「Claude 环境体检」拖入「应用程序」。发布包使用本地签名，macOS 可能提示开发者身份无法验证。 |
+| Windows 10/11 x64 | `*-windows-x64-setup.exe` | 运行安装向导，安装器会检查 WebView2 运行时，可从系统设置卸载。 |
+| Windows 10/11 x64 便携版 | `*-windows-x64-portable.exe` | 已安装 Edge WebView2 运行时的设备可以直接运行。 |
 
-## 本地测试与构建
+<details>
+<summary>如何核对安装包的 SHA-256？</summary>
 
-### macOS
+把安装包和同一版本的 `SHA256SUMS.txt` 放到一个新文件夹，在该目录打开终端。每个系统只需校验自己下载的文件。
+
+**macOS**
+
 ```bash
-# 运行完整 Swift 6 自动化测试套件（零网络依赖、不污染本机配置）
-bash test.sh
-
-# 测试 + Swift 6 严格编译 + 覆盖安装到 /Applications + 打包 arm64 DMG
-bash build.sh --test --install --dmg
+grep 'arm64.dmg$' SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
-### Windows (Go + Wails v2 + NSIS)
-```bash
-cd windows
-go test -v ./...
+**Windows PowerShell**
 
-# 在 Windows 上打包标准 x64 安装包 + 独立桌面程序（需安装 Wails v2 与 NSIS）
-wails build -clean -s -skipbindings -nsis -trimpath -platform windows/amd64
+```powershell
+Get-FileHash .\Claude-Environment-Check-*.exe -Algorithm SHA256 | Format-List Path, Hash
+Get-Content .\SHA256SUMS.txt
 ```
+
+macOS 应显示 `OK`。Windows 请逐一比对相同文件名的完整哈希值，大小写可忽略。校验失败时请重新下载对应版本。
+
+</details>
+
+## 第一次使用
+
+1. 打开「检测结果」，选择 **本机检测**。在「Claude 客户端与配置审计」里，核对终端找到的 `claude` 版本、Desktop 版本以及配置覆盖提示。
+2. 如需检查网络，选择 **联网检测**。macOS 启动时先做本机检测。Windows 桌面版启动后会自动进行一次联网检测，详情见下方的数据说明。
+3. 遇到「无法确认」，先查看该项的原因和完成的查询数。超时或外部服务限流都可能造成这个状态。更改配置后重新检测，macOS 还可以用「基线对比」查看前后差异。
+
+![Windows 桌面版的检测结果页，包含检测入口、结果摘要和各客户端状态](docs/screenshots/windows-diagnostics.png)
+
+*Windows 自动化测试环境实拍。显示的检测结果取决于运行环境。*
+
+## 如何反馈问题
+
+打开[问题表单](https://github.com/clipsone/claude-env-check/issues/new/choose)，写下系统版本、最短复现步骤、期望结果和实际结果。可以用中文或英文。自 v1.4.0 起，检测完成后可选择 **复制 Issue 摘要**，检查内容后粘贴到表单。旧版用户可直接填写出问题的检测项名称和状态。
+
+下面是精简摘要的格式示例，省略了其他检测项。
+
+```text
+claude-env-check v1.4.0 | Windows | online
+unconfirmed: api
+ok: claudeCLI, desktop
+```
+
+「复制报告」提供用于本地排查的完整报告，可能含有 IP、路径和网络配置。公开反馈请使用精简摘要。提交截图前请遮盖个人信息。
+
+## 功能与数据说明
+
+| 页面 | 可以查看或操作的内容 |
+| --- | --- |
+| 检测结果 | 客户端安装和版本、配置冲突、DNS、IPv4/IPv6、网络连通性以及系统语言和时区。 |
+| 客户端守卫状态 | 分别显示 Code、Desktop 和工作台浏览器的状态。「待验证」表示尚未在对应入口观察到成功转发。 |
+| 代理共生与工作台 | 查看本地代理客户端、管理可选的 Clash/Mihomo 集成、独立浏览器配置、Desktop 启动方式和 `claude-safe`。 |
+| 连接审计和出口历史 | 查看最近 48 小时的连接记录和出口变化，可在对应页面清空。 |
+| 基线对比（macOS） | 保存最多 10 份命名快照，筛选与当前结果不同的检测项。 |
+
+- **联网范围**　联网检测会请求 Claude API 和网页、Cloudflare、ipwho.is、ipinfo.io 或 ip.sb、ipify，以及 DNS 和 IP 信誉查询服务。相关服务可以看到请求来源，部分查询会携带待核对的 IP。开启守卫后还会周期性复检。检测结果仅反映采样时的观测。
+- **本机改动**　守卫功能会备份并更新用户目录下的 `.claude/settings.json`，可选脚本集成也会修改相应客户端配置。使用软件内的关闭或还原操作恢复设置，再退出或卸载。运行检测时可以保持这些可选功能关闭。
+- **本地记录**　连接和出口历史文件为 `connection-audit.json` 与 `exit-history.json`，位于 macOS 的 `~/Library/Application Support/local.claude-environment-check/` 或 Windows 的 `%APPDATA%\ClaudeEnvironmentCheck\`。公开反馈前请检查准备分享的内容。
+
+## 参与开发
+
+macOS 使用 Swift 6 和 SwiftUI，Windows 使用 Go、Wails v2 和 WebView2。欢迎提交可复现的错误、兼容性反馈、测试和文档改进。[贡献指南](CONTRIBUTING.md) 包含本地构建命令、代码目录和测试方式。[GitHub Actions](https://github.com/clipsone/claude-env-check/actions/workflows/ci-release.yml) 提供两个平台的构建与测试记录。
+
+本项目由社区独立维护，采用 [MIT 许可证](LICENSE)。

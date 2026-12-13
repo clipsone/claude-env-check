@@ -179,6 +179,34 @@ func TestClaudeAuditDetectsBrokenConfigDeadPortNoProxyAndConflicts(t *testing.T)
 	}
 }
 
+func TestIssueSummaryOnlyIncludesKnownChecksAndStates(t *testing.T) {
+	snapshot := Snapshot{
+		Online: true, ProbeRoute: "private route", ObservedExitIP: "192.0.2.1",
+		Verdict: Verdict{Summary: "private verdict"},
+		Readings: []Reading{
+			{ID: "sysDNS", Severity: "ok", Value: "192.0.2.2"},
+			{ID: "cli", Severity: "ok", Detail: `C:\Users\example\claude.exe`},
+			{ID: "api", Severity: "danger", Title: "private title", Detail: "private detail"},
+			{ID: "dns", Severity: "unconfirmed"},
+			{ID: "claudeWeb", Severity: "pending"},
+			{ID: "sysProxy", Severity: "caution"},
+			{ID: "locale", Severity: "neutral", Value: "en_US"},
+			{ID: "unknown name", Severity: "ok"},
+			{ID: "os", Severity: "unknown state"},
+		},
+	}
+	want := `claude-env-check v1.0.0 | Windows | online
+danger: api
+caution: proxy
+unconfirmed: dnsLeak
+pending: claudeWeb
+ok: claudeCLI, dns
+neutral: locale`
+	if got := snapshot.IssueSummary("1.0.0"); got != want {
+		t.Fatalf("unexpected issue summary:\n%s", got)
+	}
+}
+
 func TestCaptureProducesAll20ReadingsAndMarkdownReport(t *testing.T) {
 	home := t.TempDir()
 	snap := Capture(context.Background(), false, 0, proxy.ProtoHTTP, "离线测试", nil, home)
@@ -191,6 +219,14 @@ func TestCaptureProducesAll20ReadingsAndMarkdownReport(t *testing.T) {
 	}
 	if counts["egress"] != 8 || counts["network"] != 4 || counts["claude"] != 4 || counts["local"] != 4 {
 		t.Fatalf("unexpected category distribution: %+v", counts)
+	}
+	var reported []string
+	for _, line := range strings.Split(snap.IssueSummary("1.3.0"), "\n")[1:] {
+		_, checks, _ := strings.Cut(line, ": ")
+		reported = append(reported, strings.Split(checks, ", ")...)
+	}
+	if len(reported) != len(snap.Readings) {
+		t.Fatalf("missing checks in local issue summary: %v", reported)
 	}
 	md := snap.MarkdownReport("1.3.0")
 	if !strings.Contains(md, "Claude 环境体检报告 (v1.3.0") || !strings.Contains(md, "IPv6 双栈防泄漏") {

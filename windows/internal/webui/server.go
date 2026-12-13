@@ -24,10 +24,11 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/regions"
 	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 	"github.com/clipsone/claude-env-check/windows/internal/tray"
+	"github.com/clipsone/claude-env-check/windows/internal/version"
 	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
-const AppVersion = "1.3.3"
+const AppVersion = version.App
 
 //go:embed assets
 var Assets embed.FS
@@ -757,6 +758,7 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"version":             AppVersion,
 		"snapshot":            e.snapshot,
+		"issueSummary":        e.snapshot.IssueSummary(AppVersion),
 		"guard":               g,
 		"routeMode":           e.routeMode,
 		"manualPort":          e.manualPort,

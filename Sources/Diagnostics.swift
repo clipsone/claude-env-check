@@ -273,6 +273,25 @@ struct Snapshot: Codable, Sendable {
         Diagnostics.evaluateVerdict(for: self)
     }
 
+    // Public reports use only enum identifiers and states. Values, details and
+    // even verdict text can contain local paths or network information.
+    func issueSummary() -> String {
+        let mode = online ? "online" : "local"
+        var lines = ["claude-env-check v\(UpdateChecker.currentAppVersion) | macOS | \(mode)"]
+        var groups: [String: [String]] = [:]
+        for id in ReadingID.allCases {
+            guard let reading = readings[id] else { continue }
+            let status = reading.state == .pending ? "pending" : reading.severity.rawValue
+            groups[status, default: []].append(id.rawValue)
+        }
+        for status in ["danger", "caution", "unconfirmed", "pending", "ok", "neutral"] {
+            if let checks = groups[status] {
+                lines.append("\(status): \(checks.sorted().joined(separator: ", "))")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func markdownReport() -> String {
         let verdict = self.verdict
         var lines: [String] = []
@@ -316,7 +335,7 @@ struct Snapshot: Codable, Sendable {
             }
             lines.append("")
         }
-        lines.append("> 说明：报告已自动脱敏，不包含任何 API Key、Cookie 或账号凭证。")
+        lines.append("> 完整报告可能包含 IP 地址、本机路径和网络配置。公开反馈请使用「复制 Issue 摘要」。")
         return lines.joined(separator: "\n")
     }
 }

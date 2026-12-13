@@ -71,7 +71,7 @@ func (a *DesktopApp) CallAPI(method, path, bodyJSON string) (string, error) {
 	return a.engine.CallAPI(method, path, bodyJSON)
 }
 
-// CopyMarkdownReport copies a sanitized Markdown diagnostic report to the OS clipboard.
+// CopyMarkdownReport copies the full diagnostic report to the OS clipboard.
 func (a *DesktopApp) CopyMarkdownReport() error {
 	if a.ctx == nil {
 		return nil

@@ -179,11 +179,15 @@ try {
     Write-Host "  [OK] Exists: $p"
   }
 
+  $product = (Get-Content (Join-Path $PSScriptRoot "..\wails.json") -Raw -Encoding UTF8 | ConvertFrom-Json).info
   $uninstReg = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" |
     Get-ItemProperty |
-    Where-Object { $_.DisplayName -like "*Claude*" }
+    Where-Object { $_.DisplayName -eq $product.productName }
   if (-not $uninstReg) {
     throw "Uninstall registry entry not found under HKLM Uninstall!"
+  }
+  if ($uninstReg.DisplayVersion -ne $product.productVersion) {
+    throw "Installed version $($uninstReg.DisplayVersion) differs from expected $($product.productVersion)"
   }
   Write-Host "  [OK] Uninstall Registry: DisplayName=$($uninstReg.DisplayName) DisplayVersion=$($uninstReg.DisplayVersion)"
 
