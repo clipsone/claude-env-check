@@ -14,12 +14,19 @@ jobs:
   macos:
     name: macOS (Swift 6 arm64)
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check macOS, Windows and release tag versions
+        id: metadata
         run: |
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
           installer=$(plutil -extract info.productVersion raw windows/wails.json)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version in Info.plist"
+            exit 1
+          fi
           if [[ "$version" != "$installer" ]]; then
             echo "::error::Info.plist ($version) and wails.json ($installer) disagree"
             exit 1
@@ -28,10 +35,11 @@ jobs:
             echo "::error::Expected release tag v$version"
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Run Swift 6 Test Suite & Build DMG
         run: bash build.sh --test --dmg
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
           path: build/*.dmg
@@ -41,8 +49,8 @@ jobs:
     name: Windows (Wails v2 WebView2 Desktop + x64 NSIS Installer)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: windows/go.mod
           cache-dependency-path: windows/go.sum
@@ -91,7 +99,7 @@ jobs:
           Get-ChildItem ..\build\*.exe
 
       - name: Upload Windows x64 Installer & Portable EXE
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: build/*.exe
@@ -114,28 +122,27 @@ jobs:
 
       - name: Upload Windows E2E Desktop Screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-e2e-screenshots
           path: build/e2e/*.png
 
-  release:
-    name: Stage GitHub Release draft
+  verify:
+    name: Verify packages and checksums
     needs: [ macos, windows ]
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: "{macos-dmg,windows-x64}"
           merge-multiple: true
       - name: Verify all three release files and generate SHA256SUMS
+        env:
+          APP_VERSION: ${{ needs.macos.outputs.version }}
         run: |
           cd dist
-          prefix="Claude-Environment-Check-${GITHUB_REF_NAME#v}"
+          prefix="Claude-Environment-Check-${APP_VERSION}"
           files=("$prefix-arm64.dmg" "$prefix-windows-x64-setup.exe" "$prefix-windows-x64-portable.exe")
           for file in "${files[@]}"; do
             if [[ ! -s "$file" ]]; then
@@ -148,8 +155,29 @@ jobs:
           cd verified
           sha256sum -- "${files[@]}" > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-packages
+          path: dist/verified/*
+          if-no-files-found: error
+
+  release:
+    name: Stage GitHub Release draft
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-packages
+          path: dist/verified
+      - name: Confirm downloaded package checksums
+        working-directory: dist/verified
+        run: sha256sum --check SHA256SUMS.txt
       - name: Upload Release Assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/verified/*
           fail_on_unmatched_files: true
