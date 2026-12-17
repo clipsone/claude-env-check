@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/clipsone/claude-env-check/windows/internal/proxy"
+	"github.com/clipsone/claude-env-check/windows/internal/workbench"
 )
 
 func TestProbeTimeoutIsUnconfirmedInVerdict(t *testing.T) {
@@ -231,5 +232,50 @@ func TestCaptureProducesAll20ReadingsAndMarkdownReport(t *testing.T) {
 	md := snap.MarkdownReport("1.3.0")
 	if !strings.Contains(md, "Claude 环境体检报告 (v1.3.0") || !strings.Contains(md, "IPv6 双栈防泄漏") {
 		t.Fatalf("markdown report missing expected sections: %s", md)
+	}
+}
+
+func TestBuildDesktopReadingWin32AndMSIX(t *testing.T) {
+	missing := BuildDesktopReading(workbench.DesktopInstallInfo{}, false)
+	if missing.Severity != "neutral" || missing.Value != "未检测到安装" {
+		t.Fatalf("unexpected missing reading: %+v", missing)
+	}
+
+	msixNoAlias := BuildDesktopReading(workbench.DesktopInstallInfo{
+		Found:             true,
+		Kind:              workbench.DesktopKindMSIX,
+		Version:           "19.28495.1.0",
+		DisplayPath:       `C:\Program Files\WindowsApps\Claude_19.28495.1.0_x64__pzs8sxrjxfjjc\app\Claude.exe`,
+		PackageFamilyName: workbench.ClaudeMSIXFamilyName,
+		CanAlignEnv:       false,
+	}, true)
+	if msixNoAlias.Severity != "ok" || msixNoAlias.Value != "已安装 · 19.28495.1.0（MSIX · 运行中）" ||
+		!strings.Contains(msixNoAlias.Detail, "无执行别名") || strings.Contains(msixNoAlias.Detail, "建议在工作台对齐启动") {
+		t.Fatalf("unexpected MSIX no-alias reading: %+v", msixNoAlias)
+	}
+
+	msixAlias := BuildDesktopReading(workbench.DesktopInstallInfo{
+		Found:             true,
+		Kind:              workbench.DesktopKindMSIX,
+		Version:           "19.28495.1.0",
+		DisplayPath:       `C:\Users\alice\AppData\Local\Microsoft\WindowsApps\claude.exe`,
+		LaunchPath:        `C:\Users\alice\AppData\Local\Microsoft\WindowsApps\claude.exe`,
+		PackageFamilyName: workbench.ClaudeMSIXFamilyName,
+		CanAlignEnv:       true,
+	}, false)
+	if msixAlias.Severity != "ok" || !strings.Contains(msixAlias.Value, "MSIX · 未运行") || !strings.Contains(msixAlias.Detail, "已验证") {
+		t.Fatalf("unexpected MSIX alias reading: %+v", msixAlias)
+	}
+
+	win32 := BuildDesktopReading(workbench.DesktopInstallInfo{
+		Found:       true,
+		Kind:        workbench.DesktopKindWin32,
+		Version:     "19.9903.1",
+		DisplayPath: `C:\Users\alice\AppData\Local\AnthropicClaude\app-19.9903.1\claude.exe`,
+		LaunchPath:  `C:\Users\alice\AppData\Local\AnthropicClaude\app-19.9903.1\claude.exe`,
+		CanAlignEnv: true,
+	}, true)
+	if win32.Severity != "ok" || win32.Value != "已安装 · 19.9903.1（运行中）" || !strings.Contains(win32.Detail, "建议在工作台对齐启动") {
+		t.Fatalf("unexpected Win32 reading: %+v", win32)
 	}
 }

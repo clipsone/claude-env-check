@@ -3,11 +3,13 @@
 package sysenv
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -17,15 +19,21 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-const internetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+const (
+	internetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	appModelRepoPackages = `Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`
+	packageFilterHead    = 0x00000010
+)
 
 var (
 	modIphlpapi = windows.NewLazySystemDLL("iphlpapi.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procGetExtendedTcpTable        = modIphlpapi.NewProc("GetExtendedTcpTable")
-	procGetUserDefaultLocaleName   = modKernel32.NewProc("GetUserDefaultLocaleName")
-	procGetSystemDefaultLocaleName = modKernel32.NewProc("GetSystemDefaultLocaleName")
+	procGetExtendedTcpTable         = modIphlpapi.NewProc("GetExtendedTcpTable")
+	procGetUserDefaultLocaleName    = modKernel32.NewProc("GetUserDefaultLocaleName")
+	procGetSystemDefaultLocaleName  = modKernel32.NewProc("GetSystemDefaultLocaleName")
+	procFindPackagesByPackageFamily = modKernel32.NewProc("FindPackagesByPackageFamily")
+	procGetPackagePathByFullName    = modKernel32.NewProc("GetPackagePathByFullName")
 )
 
 const (
@@ -250,6 +258,210 @@ func IsProcessRunningByName(exeNames ...string) bool {
 		}
 	}
 	return false
+}
+
+// FindProcessImagePaths returns unique full executable paths for running Windows processes
+// matching exeNames (case-insensitive).
+func FindProcessImagePaths(exeNames ...string) []string {
+	if len(exeNames) == 0 {
+		return nil
+	}
+	want := map[string]bool{}
+	for _, n := range exeNames {
+		want[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for pid, name := range snapshotProcessNames() {
+		if !want[strings.ToLower(name)] {
+			continue
+		}
+		p := strings.TrimSpace(queryProcessImagePath(pid))
+		if p == "" {
+			continue
+		}
+		key := strings.ToLower(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// FindAppxPackagesByFamily queries main MSIX/AppX packages installed for the current user
+// matching any of familyNames, using native Win32 AppModel APIs with an AppModel registry fallback.
+func FindAppxPackagesByFamily(familyNames ...string) []AppxPackageInfo {
+	wanted := map[string]bool{}
+	for _, f := range familyNames {
+		if key := strings.ToLower(strings.TrimSpace(f)); key != "" {
+			wanted[key] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	byFull := map[string]AppxPackageInfo{}
+	add := func(info AppxPackageInfo) {
+		key := strings.ToLower(info.FullName)
+		if prev, ok := byFull[key]; !ok || (prev.InstallLocation == "" && info.InstallLocation != "") {
+			byFull[key] = info
+		}
+	}
+
+	missing := map[string]bool{}
+	for _, f := range familyNames {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		found := false
+		for _, pkg := range findAppxViaAPI(trimmed) {
+			if wanted[strings.ToLower(pkg.FamilyName)] {
+				add(pkg)
+				found = true
+			}
+		}
+		if !found {
+			missing[key] = true
+		}
+	}
+	if len(missing) > 0 {
+		for _, pkg := range findAppxViaRegistryKey(registry.CURRENT_USER, appModelRepoPackages, missing) {
+			add(pkg)
+		}
+	}
+
+	out := make([]AppxPackageInfo, 0, len(byFull))
+	for _, pkg := range byFull {
+		out = append(out, pkg)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].FullName) < strings.ToLower(out[j].FullName)
+	})
+	return out
+}
+
+func findAppxViaAPI(familyName string) []AppxPackageInfo {
+	if procFindPackagesByPackageFamily.Find() != nil || procGetPackagePathByFullName.Find() != nil {
+		return nil
+	}
+	famPtr, err := windows.UTF16PtrFromString(familyName)
+	if err != nil {
+		return nil
+	}
+	var count, bufLen uint32
+	r1, _, _ := procFindPackagesByPackageFamily.Call(
+		uintptr(unsafe.Pointer(famPtr)),
+		packageFilterHead,
+		uintptr(unsafe.Pointer(&count)),
+		0,
+		uintptr(unsafe.Pointer(&bufLen)),
+		0,
+		0,
+	)
+	if r1 != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) || count == 0 || bufLen == 0 {
+		return nil
+	}
+	ptrs := make([]*uint16, count)
+	buf := make([]uint16, bufLen)
+	r1, _, _ = procFindPackagesByPackageFamily.Call(
+		uintptr(unsafe.Pointer(famPtr)),
+		packageFilterHead,
+		uintptr(unsafe.Pointer(&count)),
+		uintptr(unsafe.Pointer(&ptrs[0])),
+		uintptr(unsafe.Pointer(&bufLen)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		0,
+	)
+	if r1 != 0 || count == 0 {
+		return nil
+	}
+	if count > uint32(len(ptrs)) {
+		count = uint32(len(ptrs))
+	}
+	out := make([]AppxPackageInfo, 0, count)
+	for i := uint32(0); i < count; i++ {
+		if ptrs[i] == nil {
+			continue
+		}
+		full := windows.UTF16PtrToString(ptrs[i])
+		info, ok := ParseAppxPackageFullName(full)
+		if !ok {
+			continue
+		}
+		info.InstallLocation = getPackagePathByFullName(full)
+		out = append(out, info)
+	}
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(ptrs)
+	return out
+}
+
+func getPackagePathByFullName(fullName string) string {
+	fullPtr, err := windows.UTF16PtrFromString(fullName)
+	if err != nil {
+		return ""
+	}
+	var pathLen uint32
+	r1, _, _ := procGetPackagePathByFullName.Call(
+		uintptr(unsafe.Pointer(fullPtr)),
+		uintptr(unsafe.Pointer(&pathLen)),
+		0,
+	)
+	if r1 != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) || pathLen == 0 {
+		return ""
+	}
+	buf := make([]uint16, pathLen)
+	r1, _, _ = procGetPackagePathByFullName.Call(
+		uintptr(unsafe.Pointer(fullPtr)),
+		uintptr(unsafe.Pointer(&pathLen)),
+		uintptr(unsafe.Pointer(&buf[0])),
+	)
+	if r1 != 0 {
+		return ""
+	}
+	return strings.TrimSpace(windows.UTF16ToString(buf))
+}
+
+func findAppxViaRegistryKey(root registry.Key, subkeyPath string, wanted map[string]bool) []AppxPackageInfo {
+	k, err := registry.OpenKey(root, subkeyPath, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return nil
+	}
+	defer k.Close()
+	names, err := k.ReadSubKeyNames(-1)
+	if err != nil {
+		return nil
+	}
+	var out []AppxPackageInfo
+	for _, name := range names {
+		info, ok := ParseAppxPackageFullName(name)
+		if !ok || !wanted[strings.ToLower(info.FamilyName)] {
+			continue
+		}
+		pk, err := registry.OpenKey(k, name, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		loc, _, _ := pk.GetStringValue("PackageRootFolder")
+		_ = pk.Close()
+		loc = strings.TrimSpace(loc)
+		if loc == "" {
+			continue
+		}
+		// Skip stale entries whose package root is definitely gone; allow permission-restricted WindowsApps roots.
+		if _, err := os.Stat(loc); err != nil && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		info.InstallLocation = loc
+		out = append(out, info)
+	}
+	return out
 }
 
 func ReadPlatformInfo() PlatformInfo {

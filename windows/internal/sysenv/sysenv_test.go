@@ -50,3 +50,29 @@ func TestFormatWindowsBuildVersion(t *testing.T) {
 		t.Fatalf("unexpected Windows 10 format: %q / %q", name10, ver10)
 	}
 }
+
+func TestParseAppxPackageFullName(t *testing.T) {
+	info, ok := ParseAppxPackageFullName("Claude_1.5354.0.0_x64__pzs8sxrjxfjjc")
+	if !ok || info.Name != "Claude" || info.Version != "1.5354.0.0" || info.Architecture != "x64" || info.FamilyName != "Claude_pzs8sxrjxfjjc" {
+		t.Fatalf("unexpected parsed x64 package: ok=%v info=%+v", ok, info)
+	}
+
+	arm, ok := ParseAppxPackageFullName("Claude_1.6000.1.0_arm64__pzs8sxrjxfjjc")
+	if !ok || arm.Architecture != "arm64" || arm.FamilyName != "Claude_pzs8sxrjxfjjc" {
+		t.Fatalf("unexpected parsed arm64 package: ok=%v info=%+v", ok, arm)
+	}
+
+	for _, skip := range []string{
+		"",
+		"Claude_pzs8sxrjxfjjc",
+		"Claude_1.5354.0.0_neutral_split.scale-100_pzs8sxrjxfjjc",
+		"Claude_1.5354.0.0_neutral_~_pzs8sxrjxfjjc",
+		"Claude_notaversion_x64__pzs8sxrjxfjjc",
+		"_1.0.0.0_x64__pzs8sxrjxfjjc",
+		"Claude_1.0.0.0_x64__",
+	} {
+		if got, ok := ParseAppxPackageFullName(skip); ok {
+			t.Errorf("expected %q to be rejected, got %+v", skip, got)
+		}
+	}
+}

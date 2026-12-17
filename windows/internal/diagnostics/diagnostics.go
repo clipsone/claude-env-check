@@ -1438,21 +1438,7 @@ func Capture(ctx context.Context, online bool, proxyPort int, proto proxy.Upstre
 	readings = append(readings, buildConfigConflictsReading(audit))
 
 	// 16. Claude Desktop
-	if audit.DesktopFound {
-		runState := "未运行"
-		det := audit.DesktopPath
-		if audit.DesktopRunning {
-			runState = "运行中"
-			det = audit.DesktopPath + " · 注意：Claude Desktop 不读取 ~/.claude/settings.json，建议在工作台对齐启动"
-		}
-		val := "已安装（" + runState + "）"
-		if audit.DesktopVersion != "" {
-			val = "已安装 · " + audit.DesktopVersion + "（" + runState + "）"
-		}
-		readings = append(readings, Reading{ID: "desktop", Title: "Claude Desktop", Category: "claude", Value: val, Detail: det, Severity: "ok"})
-	} else {
-		readings = append(readings, Reading{ID: "desktop", Title: "Claude Desktop", Category: "claude", Value: "未检测到安装", Detail: "已扫描 %LOCALAPPDATA%\\AnthropicClaude 及 WindowsApps", Severity: "neutral"})
-	}
+	readings = append(readings, BuildDesktopReading(audit.Desktop, audit.DesktopRunning))
 
 	// --- Group 4: local (4 items) ---
 	// 17. TimeZone Alignment

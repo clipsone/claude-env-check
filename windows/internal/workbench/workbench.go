@@ -15,7 +15,34 @@ import (
 	"github.com/clipsone/claude-env-check/windows/internal/sysenv"
 )
 
-const WrapperMarker = "REM CLAUDE-ENV-CHECK-MANAGED-WRAPPER-V1"
+const (
+	WrapperMarker = "REM CLAUDE-ENV-CHECK-MANAGED-WRAPPER-V1"
+
+	ClaudeMSIXFamilyName = "Claude_pzs8sxrjxfjjc"
+
+	DesktopKindWin32 = "win32"
+	DesktopKindMSIX  = "msix"
+)
+
+type DesktopInstallInfo struct {
+	Found             bool   `json:"found"`
+	Kind              string `json:"kind,omitempty"`              // "win32" | "msix"
+	DisplayPath       string `json:"displayPath,omitempty"`       // executable or MSIX package path shown in UI
+	LaunchPath        string `json:"launchPath,omitempty"`        // direct executable or AppExecLink alias for exec.Command
+	CanAlignEnv       bool   `json:"canAlignEnv"`                 // true when exec.Command can pass --proxy-server and TZ/LANG
+	Version           string `json:"version,omitempty"`
+	PackageFamilyName string `json:"packageFamilyName,omitempty"`
+	PackageFullName   string `json:"packageFullName,omitempty"`
+}
+
+type DesktopDiscoveryInputs struct {
+	LocalAppData      string
+	ProgramFiles      string
+	ProgramFilesX86   string
+	AppxPackages      []sysenv.AppxPackageInfo
+	RunningImagePaths []string
+	StatFile          func(path string) bool
+}
 
 type BrowserInfo struct {
 	ID             string `json:"id"`
@@ -157,12 +184,26 @@ func LaunchBrowser(spec LaunchSpec) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+func DiscoverClaudeDesktop() DesktopInstallInfo {
+	return DiscoverClaudeDesktopIn(DesktopDiscoveryInputs{
+		LocalAppData:      os.Getenv("LOCALAPPDATA"),
+		ProgramFiles:      os.Getenv("ProgramFiles"),
+		ProgramFilesX86:   os.Getenv("ProgramFiles(x86)"),
+		AppxPackages:      sysenv.FindAppxPackagesByFamily(ClaudeMSIXFamilyName),
+		RunningImagePaths: sysenv.FindProcessImagePaths("claude.exe", "Claude.exe"),
+	})
+}
+
 func DiscoverClaudeDesktopExe() string {
-	return DiscoverClaudeDesktopExeIn(os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"))
+	info := DiscoverClaudeDesktop()
+	if info.LaunchPath != "" {
+		return info.LaunchPath
+	}
+	return info.DisplayPath
 }
 
 func DiscoverClaudeDesktopVersion() string {
-	return DiscoverClaudeDesktopVersionIn(os.Getenv("LOCALAPPDATA"))
+	return DiscoverClaudeDesktop().Version
 }
 
 func DiscoverClaudeDesktopVersionIn(localApp string) string {
@@ -186,40 +227,223 @@ func DiscoverClaudeDesktopVersionIn(localApp string) string {
 }
 
 func DiscoverClaudeDesktopExeIn(localApp, pf string) string {
-	var candidates []string
-	if localApp != "" {
-		candidates = append(candidates,
-			filepath.Join(localApp, "AnthropicClaude", "claude.exe"),
-			filepath.Join(localApp, "Programs", "claude-desktop", "Claude.exe"),
-			filepath.Join(localApp, "Programs", "Claude", "Claude.exe"),
+	return DiscoverClaudeDesktopIn(DesktopDiscoveryInputs{
+		LocalAppData: localApp,
+		ProgramFiles: pf,
+	}).DisplayPath
+}
+
+func DiscoverClaudeDesktopIn(in DesktopDiscoveryInputs) DesktopInstallInfo {
+	statFile := in.StatFile
+	if statFile == nil {
+		statFile = fileOrAliasExists
+	}
+
+	var win32Candidates []string
+	if in.LocalAppData != "" {
+		win32Candidates = append(win32Candidates,
+			filepath.Join(in.LocalAppData, "AnthropicClaude", "current", "claude.exe"),
+			filepath.Join(in.LocalAppData, "AnthropicClaude", "claude.exe"),
+			filepath.Join(in.LocalAppData, "Programs", "claude-desktop", "Claude.exe"),
+			filepath.Join(in.LocalAppData, "Programs", "Claude", "Claude.exe"),
 		)
 	}
-	if pf != "" {
-		candidates = append(candidates, filepath.Join(pf, "Claude", "Claude.exe"))
+	if in.ProgramFiles != "" {
+		win32Candidates = append(win32Candidates, filepath.Join(in.ProgramFiles, "Claude", "Claude.exe"))
 	}
-	if localApp != "" {
-		candidates = append(candidates, filepath.Join(localApp, "Microsoft", "WindowsApps", "claude.exe"))
-		if matches, err := filepath.Glob(filepath.Join(localApp, "AnthropicClaude", "app-*", "claude.exe")); err == nil && len(matches) > 0 {
+	if in.ProgramFilesX86 != "" {
+		win32Candidates = append(win32Candidates, filepath.Join(in.ProgramFilesX86, "Claude", "Claude.exe"))
+	}
+	if in.LocalAppData != "" {
+		if matches, err := filepath.Glob(filepath.Join(in.LocalAppData, "AnthropicClaude", "app-*", "claude.exe")); err == nil && len(matches) > 0 {
 			sort.Slice(matches, func(i, j int) bool {
 				return compareAppExeVersionDesc(matches[i], matches[j])
 			})
-			candidates = append(candidates, matches...)
+			win32Candidates = append(win32Candidates, matches...)
 		}
 	}
-	for _, p := range candidates {
-		if p == "" {
-			continue
+	for _, p := range win32Candidates {
+		if statFile(p) {
+			return DesktopInstallInfo{
+				Found:       true,
+				Kind:        DesktopKindWin32,
+				DisplayPath: p,
+				LaunchPath:  p,
+				CanAlignEnv: true,
+				Version:     DiscoverClaudeDesktopVersionIn(in.LocalAppData),
+			}
 		}
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return p
+	}
+
+	// Check MSIX/AppX installation (AppModel registry/API, WindowsApps execution alias, or running MSIX image).
+	var pkgs []sysenv.AppxPackageInfo
+	seenFull := map[string]bool{}
+	addPkg := func(pkg sysenv.AppxPackageInfo) {
+		if pkg.FullName == "" || !strings.EqualFold(pkg.FamilyName, ClaudeMSIXFamilyName) {
+			return
+		}
+		// Ensure split/resource packages passed directly by callers are also ignored.
+		if _, ok := sysenv.ParseAppxPackageFullName(pkg.FullName); !ok {
+			return
+		}
+		key := strings.ToLower(pkg.FullName)
+		if seenFull[key] {
+			return
+		}
+		seenFull[key] = true
+		pkgs = append(pkgs, pkg)
+	}
+	for _, pkg := range in.AppxPackages {
+		addPkg(pkg)
+	}
+	for _, procPath := range in.RunningImagePaths {
+		if pkg, ok := extractClaudeMSIXFromPath(procPath); ok {
+			addPkg(pkg)
+		}
+	}
+	sort.Slice(pkgs, func(i, j int) bool {
+		return compareVersionStringsDesc(pkgs[i].Version, pkgs[j].Version, pkgs[i].FullName, pkgs[j].FullName)
+	})
+
+	var bestPkg *sysenv.AppxPackageInfo
+	if len(pkgs) > 0 {
+		bestPkg = &pkgs[0]
+	}
+	family := ClaudeMSIXFamilyName
+	if bestPkg != nil && bestPkg.FamilyName != "" {
+		family = bestPkg.FamilyName
+	}
+	aliasPath := findMSIXAlias(in.LocalAppData, family, statFile)
+
+	if aliasPath != "" || bestPkg != nil {
+		info := DesktopInstallInfo{
+			Found:             true,
+			Kind:              DesktopKindMSIX,
+			PackageFamilyName: family,
+		}
+		if bestPkg != nil {
+			info.Version = bestPkg.Version
+			info.PackageFullName = bestPkg.FullName
+		}
+		if aliasPath != "" {
+			info.DisplayPath = aliasPath
+			info.LaunchPath = aliasPath
+			info.CanAlignEnv = true
+			return info
+		}
+		display := bestPkg.InstallLocation
+		if display != "" {
+			for _, rel := range [][]string{{"app", "Claude.exe"}, {"app", "claude.exe"}, {"Claude.exe"}, {"claude.exe"}} {
+				cand := joinPathPreservingSep(display, rel...)
+				if statFile(cand) {
+					display = cand
+					break
+				}
+			}
+		} else {
+			display = bestPkg.FullName
+		}
+		info.DisplayPath = display
+		info.CanAlignEnv = false
+		return info
+	}
+
+	// Fallback: running non-MSIX Claude Desktop process from a custom location.
+	for _, procPath := range in.RunningImagePaths {
+		if isLikelyWin32ClaudeDesktopImage(procPath) && statFile(procPath) {
+			return DesktopInstallInfo{
+				Found:       true,
+				Kind:        DesktopKindWin32,
+				DisplayPath: procPath,
+				LaunchPath:  procPath,
+				CanAlignEnv: true,
+			}
+		}
+	}
+	return DesktopInstallInfo{}
+}
+
+func findMSIXAlias(localApp, familyName string, statFile func(string) bool) string {
+	if localApp == "" {
+		return ""
+	}
+	winApps := filepath.Join(localApp, "Microsoft", "WindowsApps")
+	candidates := []string{
+		filepath.Join(winApps, "claude.exe"),
+		filepath.Join(winApps, "Claude.exe"),
+	}
+	if familyName != "" {
+		candidates = append(candidates,
+			filepath.Join(winApps, familyName, "claude.exe"),
+			filepath.Join(winApps, familyName, "Claude.exe"),
+		)
+	}
+	for _, c := range candidates {
+		if statFile(c) {
+			return c
 		}
 	}
 	return ""
 }
 
+func extractClaudeMSIXFromPath(raw string) (sysenv.AppxPackageInfo, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return sysenv.AppxPackageInfo{}, false
+	}
+	isSep := func(b byte) bool { return b == '\\' || b == '/' }
+	afterWinApps := false
+	for i := 0; i < len(s); {
+		for i < len(s) && isSep(s[i]) {
+			i++
+		}
+		start := i
+		for i < len(s) && !isSep(s[i]) {
+			i++
+		}
+		seg := s[start:i]
+		if seg == "" {
+			continue
+		}
+		if afterWinApps {
+			info, ok := sysenv.ParseAppxPackageFullName(seg)
+			if ok && strings.EqualFold(info.FamilyName, ClaudeMSIXFamilyName) {
+				info.InstallLocation = s[:i]
+				return info, true
+			}
+			afterWinApps = false
+		}
+		if strings.EqualFold(seg, "WindowsApps") {
+			afterWinApps = true
+		}
+	}
+	return sysenv.AppxPackageInfo{}, false
+}
+
+func isLikelyWin32ClaudeDesktopImage(p string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "/", `\`))
+	if !strings.HasSuffix(lower, `\claude.exe`) || strings.Contains(lower, `\windowsapps\`) {
+		return false
+	}
+	return strings.Contains(lower, `\anthropicclaude\`) || strings.Contains(lower, `\claude-desktop\`)
+}
+
+func joinPathPreservingSep(base string, elems ...string) string {
+	if strings.ContainsRune(base, '\\') && !strings.ContainsRune(base, '/') {
+		parts := append([]string{strings.TrimRight(base, `\`)}, elems...)
+		return strings.Join(parts, `\`)
+	}
+	parts := append([]string{base}, elems...)
+	return filepath.Join(parts...)
+}
+
 func compareAppExeVersionDesc(pathA, pathB string) bool {
-	verA := parseAppDirVersion(filepath.Base(filepath.Dir(pathA)))
-	verB := parseAppDirVersion(filepath.Base(filepath.Dir(pathB)))
+	return compareVersionStringsDesc(filepath.Base(filepath.Dir(pathA)), filepath.Base(filepath.Dir(pathB)), pathA, pathB)
+}
+
+func compareVersionStringsDesc(verStrA, verStrB, tieA, tieB string) bool {
+	verA := parseAppDirVersion(verStrA)
+	verB := parseAppDirVersion(verStrB)
 	n := len(verA)
 	if len(verB) > n {
 		n = len(verB)
@@ -236,7 +460,7 @@ func compareAppExeVersionDesc(pathA, pathB string) bool {
 			return a > b
 		}
 	}
-	return pathA > pathB
+	return tieA > tieB
 }
 
 func parseAppDirVersion(dirName string) []int {

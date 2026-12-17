@@ -24,6 +24,14 @@ func IsProcessRunningByName(exeNames ...string) bool {
 	return false
 }
 
+func FindProcessImagePaths(exeNames ...string) []string {
+	return nil
+}
+
+func FindAppxPackagesByFamily(familyNames ...string) []AppxPackageInfo {
+	return nil
+}
+
 func ReadPlatformInfo() PlatformInfo {
 	return PlatformInfo{
 		OSName:    runtime.GOOS,

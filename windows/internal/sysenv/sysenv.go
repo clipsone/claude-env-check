@@ -50,6 +50,40 @@ type EnvOverride struct {
 	Value string `json:"value"`
 }
 
+type AppxPackageInfo struct {
+	FullName        string `json:"fullName"`
+	FamilyName      string `json:"familyName"`
+	Name            string `json:"name"`
+	Version         string `json:"version"`
+	Architecture    string `json:"architecture,omitempty"`
+	InstallLocation string `json:"installLocation,omitempty"`
+}
+
+// ParseAppxPackageFullName parses a Windows main MSIX/AppX PackageFullName
+// ("<Name>_<Version>_<Architecture>_<ResourceId>_<PublisherId>").
+// Split/resource packages with a non-empty ResourceId are skipped.
+func ParseAppxPackageFullName(fullName string) (AppxPackageInfo, bool) {
+	trimmed := strings.TrimSpace(fullName)
+	parts := strings.Split(trimmed, "_")
+	if len(parts) != 5 {
+		return AppxPackageInfo{}, false
+	}
+	name, ver, arch, resID, pubID := parts[0], parts[1], parts[2], parts[3], parts[4]
+	if name == "" || ver == "" || pubID == "" || resID != "" {
+		return AppxPackageInfo{}, false
+	}
+	if ver[0] < '0' || ver[0] > '9' {
+		return AppxPackageInfo{}, false
+	}
+	return AppxPackageInfo{
+		FullName:     trimmed,
+		FamilyName:   name + "_" + pubID,
+		Name:         name,
+		Version:      ver,
+		Architecture: arch,
+	}, true
+}
+
 // ParseWindowsProxyServer parses WinINet Registry ProxyServer values such as:
 // - "127.0.0.1:7897"
 // - "http://127.0.0.1:7897"

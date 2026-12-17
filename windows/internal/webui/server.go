@@ -77,8 +77,7 @@ type Engine struct {
 	clashSnap     *clash.ControllerSnapshot
 	scriptTargets []clash.ScriptTarget
 	browsers       []workbench.BrowserInfo
-	desktopExe     string
-	desktopVersion string
+	desktop        workbench.DesktopInstallInfo
 	routeMode      string // auto | system | proxy
 	manualPort    int
 	scanning      bool
@@ -125,8 +124,7 @@ func NewEngine() *Engine {
 	e.mux = e.buildMux()
 	e.RefreshSymbiosis()
 	e.browsers = workbench.DiscoverWindowsBrowsers()
-	e.desktopExe = workbench.DiscoverClaudeDesktopExe()
-	e.desktopVersion = workbench.DiscoverClaudeDesktopVersion()
+	e.desktop = workbench.DiscoverClaudeDesktop()
 	e.Scan(false)
 	return e
 }
@@ -400,46 +398,24 @@ func (e *Engine) ScanWithOptions(online bool, routeMode string, manualPort int) 
 	}
 
 	snap := diagnostics.Capture(context.Background(), online, target.Port, target.Proto, target.Label, e.history, e.home)
-	desktopExe := workbench.DiscoverClaudeDesktopExe()
-	desktopVer := workbench.DiscoverClaudeDesktopVersion()
+	desktop := workbench.DiscoverClaudeDesktop()
 	e.mu.Lock()
 	e.snapshot = snap
-	e.desktopExe = desktopExe
-	e.desktopVersion = desktopVer
+	e.desktop = desktop
 	e.mu.Unlock()
 }
 
 func (e *Engine) RefreshWorkbench() {
 	browsers := workbench.DiscoverWindowsBrowsers()
-	desktopExe := workbench.DiscoverClaudeDesktopExe()
-	desktopVer := workbench.DiscoverClaudeDesktopVersion()
+	desktop := workbench.DiscoverClaudeDesktop()
 	desktopRunning := workbench.IsClaudeDesktopRunning()
 
 	e.mu.Lock()
 	e.browsers = browsers
-	e.desktopExe = desktopExe
-	e.desktopVersion = desktopVer
+	e.desktop = desktop
 	for i := range e.snapshot.Readings {
 		if e.snapshot.Readings[i].ID == "desktop" {
-			if desktopExe != "" {
-				runState := "未运行"
-				det := desktopExe
-				if desktopRunning {
-					runState = "运行中"
-					det = desktopExe + " · 注意：Claude Desktop 不读取 ~/.claude/settings.json，建议在工作台对齐启动"
-				}
-				val := "已安装（" + runState + "）"
-				if desktopVer != "" {
-					val = "已安装 · " + desktopVer + "（" + runState + "）"
-				}
-				e.snapshot.Readings[i].Value = val
-				e.snapshot.Readings[i].Detail = det
-				e.snapshot.Readings[i].Severity = "ok"
-			} else {
-				e.snapshot.Readings[i].Value = "未检测到安装"
-				e.snapshot.Readings[i].Detail = "已扫描 %LOCALAPPDATA%\\AnthropicClaude 及 WindowsApps"
-				e.snapshot.Readings[i].Severity = "neutral"
-			}
+			e.snapshot.Readings[i] = diagnostics.BuildDesktopReading(desktop, desktopRunning)
 			break
 		}
 	}
@@ -461,8 +437,7 @@ func (e *Engine) RefreshSymbiosis() {
 	}
 	targets := clash.InspectScriptTargets(e.appData, e.stateDir)
 	browsers := workbench.DiscoverWindowsBrowsers()
-	desktopExe := workbench.DiscoverClaudeDesktopExe()
-	desktopVer := workbench.DiscoverClaudeDesktopVersion()
+	desktop := workbench.DiscoverClaudeDesktop()
 
 	e.mu.Lock()
 	e.clients = clients
@@ -470,8 +445,7 @@ func (e *Engine) RefreshSymbiosis() {
 	e.clashEP = activeEP
 	e.scriptTargets = targets
 	e.browsers = browsers
-	e.desktopExe = desktopExe
-	e.desktopVersion = desktopVer
+	e.desktop = desktop
 	if len(clients) > 0 {
 		e.guard.DetectedPort = clients[0].Port
 	} else if snap != nil && snap.MixedPort > 0 {
@@ -769,8 +743,9 @@ func (e *Engine) handleState(w http.ResponseWriter, r *http.Request) {
 		"clash":               e.clashSnap,
 		"scriptTargets":       e.scriptTargets,
 		"browsers":            e.browsers,
-		"desktopExe":          e.desktopExe,
-		"desktopVersion":      e.desktopVersion,
+		"desktop":             e.desktop,
+		"desktopExe":          e.desktop.DisplayPath,
+		"desktopVersion":      e.desktop.Version,
 		"shellGuardInstalled": workbench.IsShellGuardInstalled(e.home),
 		"autoStart":           workbench.IsAutoStartEnabled(),
 		"audit":               map[string]any{"stats": stats, "recent": recent},
@@ -983,14 +958,9 @@ func (e *Engine) handleWorkbenchDesktop(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	e.guardLifecycle.Lock()
 	defer e.guardLifecycle.Unlock()
-	freshExe := workbench.DiscoverClaudeDesktopExe()
-	freshVer := workbench.DiscoverClaudeDesktopVersion()
+	fresh := workbench.DiscoverClaudeDesktop()
 	e.mu.Lock()
-	if freshExe != "" {
-		e.desktopExe = freshExe
-		e.desktopVersion = freshVer
-	}
-	exe := e.desktopExe
+	e.desktop = fresh
 	port, guarded, routeErr := e.workbenchPortLocked(proxy.ClientDesktop)
 	cc := e.guard.LastVerifiedCountry
 	if cc == "" {
@@ -1002,13 +972,25 @@ func (e *Engine) handleWorkbenchDesktop(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusConflict, map[string]string{"error": routeErr.Error()})
 		return
 	}
-	cmd, err := workbench.LaunchClaudeDesktopAligned(exe, e.stateDir, port, cc, tz, body.Isolated)
+	if !fresh.Found {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未找到 Windows 版 Claude Desktop"})
+		return
+	}
+	if !fresh.CanAlignEnv {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "检测到 MSIX 版 Claude Desktop，但系统未暴露可执行别名，受 Windows 容器权限限制无法直接注入 --proxy-server 与进程 TZ/LANG。请开启 Clash TUN 或系统代理，或改用常规 EXE 安装版以使用工作台对齐启动。"})
+		return
+	}
+	cmd, err := workbench.LaunchClaudeDesktopAligned(fresh.LaunchPath, e.stateDir, port, cc, tz, body.Isolated)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	e.trackWorkbenchProcess(proxy.ClientDesktop, cmd, guarded)
-	writeJSON(w, http.StatusOK, map[string]string{"message": "已对齐环境启动 Windows 版 Claude Desktop（Chromium 渲染层与 Node 主进程均走本地守卫）。"})
+	msg := "已对齐环境启动 Windows 版 Claude Desktop（Chromium 渲染层与 Node 主进程均走本地守卫）。"
+	if fresh.Kind == workbench.DesktopKindMSIX {
+		msg = "已通过 MSIX 执行别名启动 Claude Desktop，请在首页确认「Claude Desktop」守卫状态变为「已验证」。"
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": msg})
 }
 
 func (e *Engine) handleWorkbenchRefresh(w http.ResponseWriter, r *http.Request) {

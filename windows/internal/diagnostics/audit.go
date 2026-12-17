@@ -47,10 +47,14 @@ type ClaudeAuditReport struct {
 	RegistryOverrides      []sysenv.EnvOverride `json:"registryOverrides,omitempty"`
 	ProcessEnvOverrides    []string             `json:"processEnvOverrides,omitempty"`
 	ShellOverrides         []ShellOverride      `json:"shellOverrides,omitempty"`
-	DesktopPath            string               `json:"desktopPath,omitempty"`
-	DesktopVersion         string               `json:"desktopVersion,omitempty"`
-	DesktopFound           bool                 `json:"desktopFound"`
-	DesktopRunning         bool                 `json:"desktopRunning"`
+	DesktopPath            string                       `json:"desktopPath,omitempty"`
+	DesktopVersion         string                       `json:"desktopVersion,omitempty"`
+	DesktopKind            string                       `json:"desktopKind,omitempty"`
+	DesktopPackageFamily   string                       `json:"desktopPackageFamily,omitempty"`
+	DesktopCanAlignEnv     bool                         `json:"desktopCanAlignEnv,omitempty"`
+	DesktopFound           bool                         `json:"desktopFound"`
+	DesktopRunning         bool                         `json:"desktopRunning"`
+	Desktop                workbench.DesktopInstallInfo `json:"-"`
 }
 
 func InspectClaudeAudit(home string) ClaudeAuditReport {
@@ -80,11 +84,70 @@ func InspectClaudeAudit(home string) ClaudeAuditReport {
 	}
 	sort.Strings(report.ProcessEnvOverrides)
 
-	report.DesktopPath = workbench.DiscoverClaudeDesktopExe()
-	report.DesktopVersion = workbench.DiscoverClaudeDesktopVersion()
-	report.DesktopFound = report.DesktopPath != ""
+	desktop := workbench.DiscoverClaudeDesktop()
+	report.Desktop = desktop
+	report.DesktopPath = desktop.DisplayPath
+	report.DesktopVersion = desktop.Version
+	report.DesktopKind = desktop.Kind
+	report.DesktopPackageFamily = desktop.PackageFamilyName
+	report.DesktopCanAlignEnv = desktop.CanAlignEnv
+	report.DesktopFound = desktop.Found
 	report.DesktopRunning = workbench.IsClaudeDesktopRunning()
 	return report
+}
+
+// BuildDesktopReading formats the Claude Desktop diagnostic reading shared by Capture and RefreshWorkbench.
+func BuildDesktopReading(info workbench.DesktopInstallInfo, running bool) Reading {
+	if !info.Found {
+		return Reading{
+			ID:       "desktop",
+			Title:    "Claude Desktop",
+			Category: "claude",
+			Value:    "未检测到安装",
+			Detail:   `已扫描 %LOCALAPPDATA%\AnthropicClaude、WindowsApps 及 MSIX 应用登记`,
+			Severity: "neutral",
+		}
+	}
+	runState := "未运行"
+	if running {
+		runState = "运行中"
+	}
+	if info.Kind == workbench.DesktopKindMSIX {
+		val := "已安装（MSIX · " + runState + "）"
+		if info.Version != "" {
+			val = "已安装 · " + info.Version + "（MSIX · " + runState + "）"
+		}
+		det := info.DisplayPath
+		if info.CanAlignEnv {
+			det += " · MSIX 执行别名；若在工作台对齐启动，请确认守卫状态变为「已验证」"
+		} else {
+			det += " · MSIX 容器包（无执行别名），无法通过命令行注入 --proxy-server 与进程 TZ，请依赖系统代理或 Clash TUN"
+		}
+		return Reading{
+			ID:       "desktop",
+			Title:    "Claude Desktop",
+			Category: "claude",
+			Value:    val,
+			Detail:   det,
+			Severity: "ok",
+		}
+	}
+	det := info.DisplayPath
+	if running {
+		det += " · 注意：Claude Desktop 不读取 ~/.claude/settings.json，建议在工作台对齐启动"
+	}
+	val := "已安装（" + runState + "）"
+	if info.Version != "" {
+		val = "已安装 · " + info.Version + "（" + runState + "）"
+	}
+	return Reading{
+		ID:       "desktop",
+		Title:    "Claude Desktop",
+		Category: "claude",
+		Value:    val,
+		Detail:   det,
+		Severity: "ok",
+	}
 }
 
 func locateClaudeCLI(home string) (string, string) {

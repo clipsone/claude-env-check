@@ -77,14 +77,18 @@ func TestEngineCallAPIInProcessWailsIPC(t *testing.T) {
 		t.Fatalf("CallAPI /api/state failed: %v", err)
 	}
 	var st struct {
-		Version      string `json:"version"`
-		IssueSummary string `json:"issueSummary"`
+		Version      string          `json:"version"`
+		IssueSummary string          `json:"issueSummary"`
+		Desktop      json.RawMessage `json:"desktop"`
 		Snapshot     struct {
 			Readings []any `json:"readings"`
 		} `json:"snapshot"`
 	}
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		t.Fatalf("invalid JSON from /api/state: %v", err)
+	}
+	if len(st.Desktop) == 0 {
+		t.Fatalf("expected desktop metadata object in /api/state")
 	}
 	if st.Version != AppVersion || len(st.Snapshot.Readings) != 20 {
 		t.Fatalf("unexpected state payload: version=%q readings=%d", st.Version, len(st.Snapshot.Readings))

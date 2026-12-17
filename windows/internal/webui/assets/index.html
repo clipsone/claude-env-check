@@ -459,10 +459,21 @@ function render() {
   }
 
   // Client routes
+  const desk = state.desktop || {
+    found: !!state.desktopExe,
+    kind: state.desktopExe ? "win32" : "",
+    displayPath: state.desktopExe || "",
+    canAlignEnv: !!state.desktopExe,
+    version: state.desktopVersion || "",
+    packageFamilyName: "",
+  };
+  const desktopSetup = (desk.found && !desk.canAlignEnv)
+    ? "MSIX 版无执行别名，请依赖系统代理或 Clash TUN"
+    : "在工作台选择「对齐环境启动」";
   const routeStates = state.clientRoutes || {};
   const managedClients = [
     ["code", "Claude Code", "启动守卫后重新打开 Claude Code"],
-    ["desktop", "Claude Desktop", "在工作台选择「对齐环境启动」"],
+    ["desktop", "Claude Desktop", desktopSetup],
     ["browser", "工作台浏览器", "在工作台启动隔离浏览器"],
   ];
   const routeRows = managedClients.map(([id, name, setup]) => {
@@ -570,18 +581,28 @@ function render() {
       </div>`;
   }
 
-  const desktopBadge = state.desktopVersion ? `<span class="pill ok">v${esc(state.desktopVersion)}</span>` : "";
+  const desktopBadges = [
+    desk.kind === "msix" ? `<span class="pill muted">MSIX</span>` : "",
+    desk.version ? `<span class="pill ok">v${esc(desk.version)}</span>` : "",
+  ].filter(Boolean).join(" ");
+  const desktopCanLaunch = !!(desk.found && desk.canAlignEnv);
+  const desktopNote = desk.found && !desk.canAlignEnv
+    ? `<div class="note muted">检测到 MSIX 版 Claude Desktop（${esc(desk.packageFamilyName || "WindowsApps")}），当前未提供应用执行别名，受 Windows 容器权限限制无法直接注入 --proxy-server 与进程 TZ/LANG。请保持系统代理或 Clash TUN 开启，或在 Windows「设置 → 应用 → 应用执行别名」检查别名；如需工作台独立代理锁定，请改用常规 EXE 安装版。</div>`
+    : (desk.found && desk.kind === "msix" && desk.canAlignEnv
+      ? `<div class="note muted">检测到 MSIX 执行别名；启动后请在「检测结果」确认 Claude Desktop 守卫状态变为「已验证」。</div>`
+      : "");
   document.getElementById("desktopCard").innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong>Claude Desktop（Windows 对齐启动）</strong>
-      ${desktopBadge}
+      <div style="display:flex;gap:6px;align-items:center">${desktopBadges}</div>
     </div>
     <div class="sub">同时锁死 Chromium 渲染层（--proxy-server + --disable-quic）与 Electron Node 主进程代理，并注入进程级 TZ/LANG。</div>
     <div class="toolbar" style="margin-top:10px">
-      <span class="mono muted">${esc(state.desktopExe || "未检测到 Claude Desktop")}</span>
-      <button class="primary" ${state.desktopExe ? "" : "disabled"} onclick="launchDesktop(false)">对齐环境启动</button>
-      <button ${state.desktopExe ? "" : "disabled"} onclick="launchDesktop(true)">独立 Profile 启动</button>
-    </div>`;
+      <span class="mono muted" style="word-break:break-all">${esc(desk.displayPath || "未检测到 Claude Desktop")}</span>
+      <button class="primary" ${desktopCanLaunch ? "" : "disabled"} onclick="launchDesktop(false)">对齐环境启动</button>
+      <button ${desktopCanLaunch ? "" : "disabled"} onclick="launchDesktop(true)">独立 Profile 启动</button>
+    </div>
+    ${desktopNote}`;
 
   document.getElementById("shellCard").innerHTML = `
     <strong>终端防漏安全壳（claude-safe.cmd）</strong>
